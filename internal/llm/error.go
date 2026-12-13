@@ -20,6 +20,9 @@ const (
 	KindConfig
 	// KindTooLong: the request exceeds what the model takes.
 	KindTooLong
+	KindService
+	KindProxy
+	KindLocal
 )
 
 // Error is a failed request. Detail is the service's own message, with the
@@ -52,6 +55,12 @@ func (k Kind) String() string {
 		return "tls"
 	case KindConfig:
 		return "config"
+	case KindService:
+		return "service"
+	case KindProxy:
+		return "proxy"
+	case KindLocal:
+		return "local"
 	case KindTooLong:
 		return "too long"
 	}

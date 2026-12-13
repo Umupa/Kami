@@ -28,8 +28,8 @@ func (responses) body(req Request) map[string]any {
 
 func (responses) headers(http.Header) {}
 
-func (responses) event(name, data string, onText func(string)) (bool, error) {
-	if data == "" {
+func (responses) event(name string, data []byte, onText func(string)) (bool, error) {
+	if len(data) == 0 {
 		return false, nil
 	}
 	var ev struct {
@@ -44,8 +44,8 @@ func (responses) event(name, data string, onText func(string)) (bool, error) {
 		Code    string `json:"code"`
 		Message string `json:"message"`
 	}
-	if err := json.Unmarshal([]byte(data), &ev); err != nil {
-		return false, &Error{Kind: KindConfig, Detail: "unreadable stream event: " + truncate(data), Err: err}
+	if err := json.Unmarshal(data, &ev); err != nil {
+		return false, &Error{Kind: KindConfig, Detail: "unreadable stream event: " + truncate(string(data)), Err: err}
 	}
 	if name == "" {
 		name = ev.Type
@@ -55,7 +55,9 @@ func (responses) event(name, data string, onText func(string)) (bool, error) {
 		if ev.Delta != "" {
 			onText(ev.Delta)
 		}
-	case "response.completed", "response.incomplete":
+	case "response.incomplete":
+		return false, &Error{Kind: KindService, Detail: "incomplete response"}
+	case "response.completed":
 		return true, nil
 	case "response.failed":
 		if ev.Response.Error == nil {

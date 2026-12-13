@@ -2,6 +2,7 @@ package macos
 
 import (
 	"errors"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -90,6 +91,10 @@ func FocusedElement(timeout time.Duration) (Focused, error) {
 	var err error
 	withPool(func() {
 		sys := axCreateSystemWide()
+		if sys == 0 {
+			err = errors.New("macos: no system accessibility element")
+			return
+		}
 		defer cfRelease(sys)
 		axSetMessagingTimeout(sys, float32(timeout.Seconds()))
 		elem, ok := copyAttr(sys, "AXFocusedUIElement")
@@ -101,6 +106,7 @@ func FocusedElement(timeout time.Duration) (Focused, error) {
 		axSetMessagingTimeout(elem, float32(timeout.Seconds()))
 		f.Role = stringAttr(elem, "AXRole")
 		f.Subrole = stringAttr(elem, "AXSubrole")
+		f.SelectedLength = -1
 		if f.Secure() {
 			return
 		}
@@ -111,7 +117,9 @@ func FocusedElement(timeout time.Duration) (Focused, error) {
 			}
 			cfRelease(v)
 		}
-		f.SelectedLength = -1
+		if strings.TrimSpace(f.Selected) != "" {
+			return
+		}
 		if v, ok := copyAttr(elem, "AXSelectedTextRange"); ok {
 			var r struct{ Location, Length int }
 			if axValueGetValue(v, axValueCFRange, unsafe.Pointer(&r)) {
@@ -119,8 +127,12 @@ func FocusedElement(timeout time.Duration) (Focused, error) {
 			}
 			cfRelease(v)
 		}
+		// Only the copy fallback's whole-line check needs the document.
+		if !f.HasSelection || f.SelectedLength != 0 {
+			return
+		}
 		if v, ok := copyAttr(elem, "AXValue"); ok {
-			if isString(objc.ID(v)) && objc.Send[int](objc.ID(v), sel("length")) <= maxComparedValue {
+			if isString(objc.ID(v)) && objc.Send[int](objc.ID(v), sel("lengthOfBytesUsingEncoding:"), 4) <= maxComparedValue {
 				f.Value = goString(objc.ID(v))
 			}
 			cfRelease(v)

@@ -38,34 +38,37 @@ type backend struct {
 	access  func() bool
 	display func() mygo.Display
 	freeze  func(context.Context, mygo.Display) (*macos.Image, error)
-	read    func(context.Context, *macos.Image, macos.Rect) Result
+	read    func(context.Context, *macos.Image, macos.Rect, []string) Result
 	// warm loads recognition in the background without blocking the picker.
-	warm func()
+	warm func([]string)
 }
 
 // Capturer owns one complete capture, including recognition. Its methods run
 // on the main thread; workers return through post and cannot change its state.
 type Capturer struct {
-	log         *slog.Logger
-	done        func(Result)
-	post        func(func())
-	sys         backend
-	present     func() error
-	dismiss     func()
-	keyWindow   func() bool
-	state       phase
-	generation  uint64
-	cancel      context.CancelFunc
-	win         *mygo.Window
-	display     mygo.Display
-	shot        *macos.Image
-	bitmap      *ui.Bitmap
-	sel         selection
-	ink         bool
-	fadeStarted bool
-	hint        ui.Rect
-	memory      *idleMemory
-	memoryDirty bool
+	log             *slog.Logger
+	done            func(Result)
+	post            func(func())
+	sys             backend
+	present         func() error
+	dismiss         func()
+	keyWindow       func() bool
+	state           phase
+	generation      uint64
+	languages       []string
+	activeLanguages []string
+	cancel          context.CancelFunc
+	win             *mygo.Window
+	display         mygo.Display
+	shot            *macos.Image
+	bitmap          *ui.Bitmap
+	sel             selection
+	ink             bool
+	fadeStarted     bool
+	hint            ui.Rect
+	hintTextHeight  float32
+	memory          *idleMemory
+	memoryDirty     bool
 }
 
 // New returns an idle Capturer. Vision unloads its models within seconds of
@@ -79,13 +82,13 @@ func New(log *slog.Logger, done func(Result)) *Capturer {
 			return macos.CaptureDisplay(ctx, uint32(d.ID), int(math.Round(float64(d.Bounds.Width)*d.ScaleFactor)), int(math.Round(float64(d.Bounds.Height)*d.ScaleFactor)))
 		},
 		read: recognize,
-		warm: func() {
+		warm: func(languages []string) {
 			if !warming.CompareAndSwap(false, true) {
 				return
 			}
 			go func() {
 				defer warming.Store(false)
-				macos.WarmUpVision()
+				macos.WarmUpVisionWithLanguages(languages)
 			}()
 		},
 	}}
@@ -93,6 +96,12 @@ func New(log *slog.Logger, done func(Result)) *Capturer {
 	c.present, c.dismiss = c.show, c.destroyPicker
 	c.keyWindow = func() bool { return c.win != nil && c.win.IsFocused() }
 	return c
+}
+
+// SetLanguages applies to the next capture. A reload during framing leaves
+// the current warm-up and recognition on the same language list.
+func (c *Capturer) SetLanguages(myLang, foreignLang string) {
+	c.languages = macos.OCRRecognitionLanguages(myLang, foreignLang)
 }
 
 // Busy includes acquisition, framing, recognition and shutdown.
@@ -112,8 +121,9 @@ func (c *Capturer) Start() {
 	if c.memory.cancel() {
 		c.memoryDirty = true
 	}
+	c.activeLanguages = c.languages
 	if c.sys.warm != nil {
-		c.sys.warm()
+		c.sys.warm(c.activeLanguages)
 	}
 	c.state = freezing
 	c.generation++
@@ -218,13 +228,14 @@ func (c *Capturer) finish(region *ui.Rect) {
 	c.dismiss()
 	px := pixelRect(*region, float64(c.display.Bounds.Width), float64(c.display.Bounds.Height), shot.W, shot.H)
 	id := c.generation
+	languages := c.activeLanguages
 	ctx, cancel := context.WithTimeout(context.Background(), recognitionTimeout)
 	c.cancel = cancel
 	go func() {
 		defer cancel()
 		defer shot.Release()
 		start := time.Now()
-		res := c.sys.read(ctx, shot, px)
+		res := c.sys.read(ctx, shot, px, languages)
 		c.log.Info("capture recognized", "ms", time.Since(start).Milliseconds(), "found", res.Text != "", "err", res.Err)
 		c.post(func() {
 			if c.generation != id || c.state != recognizing {
@@ -262,13 +273,13 @@ func (c *Capturer) Close() {
 	c.dismiss()
 }
 
-func recognize(ctx context.Context, shot *macos.Image, px macos.Rect) Result {
+func recognize(ctx context.Context, shot *macos.Image, px macos.Rect, languages []string) Result {
 	crop, err := shot.Crop(px)
 	if err != nil {
 		return Result{Err: err}
 	}
 	defer crop.Release()
-	lines, err := macos.RecognizeTextContext(ctx, crop)
+	lines, err := macos.RecognizeTextWithLanguages(ctx, crop, languages)
 	if err != nil {
 		return Result{Err: err}
 	}

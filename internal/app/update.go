@@ -44,7 +44,8 @@ type updates struct {
 	skipped string
 	// asked is the phase of a check the user asked for while no newer
 	// version is known; 0 once they close its screen.
-	asked panel.UpdatePhase
+	asked               panel.UpdatePhase
+	checking, dismissed bool
 }
 
 func newUpdates(log *slog.Logger, changed func()) *updates {
@@ -66,81 +67,92 @@ func (u *updates) run(ctx context.Context) {
 		case <-time.After(wait):
 		}
 		wait = updateEvery
-		u.check(ctx)
+		u.check(ctx, false)
 	}
 }
 
-// check looks for a newer version unless one is downloading or installed,
-// and reports whether it could tell.
-func (u *updates) check(ctx context.Context) bool {
-	if u.installing() {
-		return true
+// Check joins the scheduled check if it is already in flight.
+func (u *updates) Check() {
+	u.check(context.Background(), true)
+}
+
+func (u *updates) beginCheck(manual bool) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.state.Phase == panel.UpdateDownloading || u.state.Phase == panel.UpdateReady {
+		return false
+	}
+	if manual {
+		u.asked = panel.UpdateChecking
+		u.dismissed = false
+	}
+	if u.checking {
+		return false
+	}
+	u.checking = true
+	return true
+}
+
+func (u *updates) check(ctx context.Context, manual bool) {
+	start := u.beginCheck(manual)
+	if manual {
+		mygo.RunOnMain(u.changed)
+	}
+	if !start {
+		return
+	}
+	go func() {
+		found, phase := u.probe(ctx)
+		if u.finishCheck(found, phase, mygo.App.Version()) {
+			mygo.RunOnMain(u.changed)
+		}
+	}()
+}
+
+func (u *updates) probe(ctx context.Context) (*mygo.Update, panel.UpdatePhase) {
+	if !mygo.Updater.Enabled() {
+		if mygo.App.IsPackaged() && !mygo.IsDev() {
+			return nil, panel.UpdateReadOnly
+		}
+		return nil, panel.UpdateUnsupported
 	}
 	ctx, cancel := context.WithTimeout(ctx, updateCheckLimit)
 	defer cancel()
 	found, err := mygo.Updater.Check(ctx)
 	if err != nil {
-		u.log.Warn("update check", "err", err)
-		return false
+		u.log.Warn("update check failed")
+		return nil, panel.UpdateCheckFailed
 	}
-	if found == nil {
-		u.log.Info("update check", "latest", true)
-		return true
-	}
-	u.log.Info("update found", "version", found.Version)
-	u.mu.Lock()
-	if u.state.Version != found.Version {
-		u.later = false
-	}
-	u.found = found
-	u.state = panel.UpdateState{Phase: panel.UpdateAvailable, Current: mygo.App.Version(), Version: found.Version, Notes: found.Notes}
-	u.mu.Unlock()
-	mygo.RunOnMain(u.changed)
-	return true
+	return found, panel.UpdateLatest
 }
 
-func (u *updates) installing() bool {
+// An install may have started from an earlier offer while the network
+// was busy. Only that installer may advance the state from then on.
+func (u *updates) finishCheck(found *mygo.Update, phase panel.UpdatePhase, current string) bool {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.state.Phase == panel.UpdateDownloading || u.state.Phase == panel.UpdateReady
-}
-
-// Check looks for a newer version now, as the user asked from the menu or
-// with /update; its screen shows the outcome. A version being downloaded or
-// installed needs no check.
-func (u *updates) Check() {
-	if u.installing() {
-		return
+	u.checking = false
+	dismissed := u.dismissed
+	u.dismissed = false
+	sameFailure := u.state.Phase == panel.UpdateFailed && found != nil && found.Version == u.state.Version
+	if u.state.Phase == panel.UpdateDownloading || u.state.Phase == panel.UpdateReady || sameFailure {
+		u.asked = 0
+		return false
 	}
-	if !mygo.Updater.Enabled() {
-		u.setAsked(panel.UpdateUnsupported)
-		return
+	asked := u.asked == panel.UpdateChecking
+	if found != nil {
+		if u.state.Version != found.Version {
+			u.later = dismissed
+		}
+		u.found = found
+		u.state = panel.UpdateState{Phase: panel.UpdateAvailable, Current: current, Version: found.Version, Notes: found.Notes}
 	}
-	u.setAsked(panel.UpdateChecking)
-	go func() {
-		phase := panel.UpdateCheckFailed
-		if u.check(context.Background()) {
-			phase = panel.UpdateLatest
-		}
-		u.mu.Lock()
-		switch {
-		case u.state.Phase != 0:
-			// The newer version takes the screen over.
-			u.asked = 0
-		case u.asked == panel.UpdateChecking:
-			// Closed while checking, nothing waits for the outcome.
-			u.asked = phase
-		}
-		u.mu.Unlock()
-		mygo.RunOnMain(u.changed)
-	}()
-}
-
-func (u *updates) setAsked(phase panel.UpdatePhase) {
-	u.mu.Lock()
-	u.asked = phase
-	u.mu.Unlock()
-	mygo.RunOnMain(u.changed)
+	if u.state.Phase != 0 {
+		u.asked = 0
+	} else if asked {
+		u.asked = phase
+	}
+	return asked || found != nil
 }
 
 // State returns the newer version, or else the check the user asked for;
@@ -199,13 +211,18 @@ func (u *updates) Install() {
 				return
 			}
 			u.mu.Lock()
-			u.state.Progress = float64(done) / float64(total)
+			progress := min(1.0, max(0.0, float64(done)/float64(total)))
+			if u.found != found || u.state.Phase != panel.UpdateDownloading || int(progress*100) <= int(u.state.Progress*100) {
+				u.mu.Unlock()
+				return
+			}
+			u.state.Progress = progress
 			u.mu.Unlock()
 			mygo.RunOnMain(u.changed)
 		})
 		u.mu.Lock()
 		if err != nil {
-			u.log.Error("update install", "version", found.Version, "err", err)
+			u.log.Error("update install failed", "version", found.Version)
 			u.state.Phase = panel.UpdateFailed
 		} else {
 			u.log.Info("update installed", "version", found.Version)
@@ -220,6 +237,7 @@ func (u *updates) Install() {
 func (u *updates) Later() {
 	u.mu.Lock()
 	u.later = true
+	u.dismissed = u.checking
 	u.asked = 0
 	u.mu.Unlock()
 }

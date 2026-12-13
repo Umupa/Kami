@@ -1,14 +1,12 @@
 // Package operator is the panel's operator mode: a source that starts with
 // /operator asks about the app's own settings or changes them, in natural
-// language, answered by the configured model. It is the only way to see and
-// change settings in the app; model services are left to a coding agent.
+// language, answered by the configured model.
 package operator
 
 import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -18,31 +16,24 @@ import (
 // Command is what starts operator mode at the start of a source.
 const Command = "/operator"
 
-var leading = regexp.MustCompile(`^\s*/operator(\s|$)`)
-
-// Leading reports whether text starts with the command, and returns the
-// request after it.
-func Leading(text string) (request string, ok bool) {
-	loc := leading.FindStringIndex(text)
-	if loc == nil {
-		return text, false
+// Token recognizes only a complete ASCII command with a word boundary.
+// Leading whitespace is ASCII too, so its byte and rune offsets agree.
+func Token(text string) (start, end int, ok bool) {
+	const ws = " \t\r\n\f"
+	rest := strings.TrimLeft(text, ws)
+	if !strings.HasPrefix(rest, Command) || len(rest) > len(Command) && !strings.ContainsRune(ws, rune(rest[len(Command)])) {
+		return 0, 0, false
 	}
-	return strings.TrimSpace(text[loc[1]:]), true
+	start = len(text) - len(rest)
+	return start, start + len(Command), true
 }
 
-// Token returns the runes of the command in text, for styling it: start and
-// end rune offsets, ok false when text does not start with it.
-func Token(text string) (start, end int, ok bool) {
-	i := strings.Index(text, Command)
-	if i < 0 || strings.TrimSpace(text[:i]) != "" {
-		return 0, 0, false
+func Leading(text string) (string, bool) {
+	_, end, ok := Token(text)
+	if !ok {
+		return text, false
 	}
-	rest := text[i+len(Command):]
-	if rest != "" && !strings.ContainsAny(rest[:1], " \t\n") {
-		return 0, 0, false
-	}
-	start = utf8.RuneCountInString(text[:i])
-	return start, start + utf8.RuneCountInString(Command), true
+	return strings.TrimSpace(text[end:]), true
 }
 
 // fence opens the block at the end of a reply that carries what to change.
@@ -82,7 +73,12 @@ func ParsePlan(reply string) (p Plan, ok bool, err error) {
 	}
 	body := reply[i+len(fence):]
 	if j := strings.Index(body, "```"); j >= 0 {
+		if strings.TrimSpace(body[j+3:]) != "" {
+			return Plan{}, true, errors.New("operator: trailing content")
+		}
 		body = body[:j]
+	} else {
+		return Plan{}, true, errors.New("operator: incomplete plan")
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(body)), &p); err != nil {
 		return Plan{}, true, fmt.Errorf("operator: unreadable plan: %w", err)

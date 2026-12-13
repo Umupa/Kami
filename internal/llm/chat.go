@@ -26,8 +26,8 @@ func (chatCompletions) body(req Request) map[string]any {
 
 func (chatCompletions) headers(http.Header) {}
 
-func (chatCompletions) event(_, data string, onText func(string)) (bool, error) {
-	switch data {
+func (chatCompletions) event(_ string, data []byte, onText func(string)) (bool, error) {
+	switch string(data) {
 	case "":
 		return false, nil
 	case "[DONE]":
@@ -45,8 +45,8 @@ func (chatCompletions) event(_, data string, onText func(string)) (bool, error) 
 			Code    any    `json:"code"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-		return false, &Error{Kind: KindConfig, Detail: "unreadable stream event: " + truncate(data), Err: err}
+	if err := json.Unmarshal(data, &chunk); err != nil {
+		return false, &Error{Kind: KindConfig, Detail: "unreadable stream event: " + truncate(string(data)), Err: err}
 	}
 	if chunk.Error != nil {
 		kind := KindUnknown
@@ -58,6 +58,9 @@ func (chatCompletions) event(_, data string, onText func(string)) (bool, error) 
 	for _, c := range chunk.Choices {
 		if c.Delta.Content != "" {
 			onText(c.Delta.Content)
+		}
+		if c.FinishReason != nil && (*c.FinishReason == "length" || *c.FinishReason == "content_filter") {
+			return false, &Error{Kind: KindService, Detail: "incomplete reply"}
 		}
 	}
 	return false, nil

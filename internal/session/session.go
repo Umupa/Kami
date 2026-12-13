@@ -6,6 +6,8 @@ package session
 import (
 	"github.com/Umupa/Kami/internal/llm"
 	"github.com/Umupa/Kami/internal/mode"
+	"strings"
+	"time"
 )
 
 // Status is the state of a turn.
@@ -21,10 +23,12 @@ const (
 // Turn is one request and its reply. The first turn's request is the
 // session's source; later ones are follow-ups.
 type Turn struct {
-	Ask    string
-	Reply  string
-	Status Status
-	Err    error
+	Ask     string
+	Reply   string
+	Status  Status
+	Err     error
+	Host    string
+	Elapsed time.Duration
 	// Dropped is how many earlier turns were left out of the request to fit
 	// the model's context; Parts how many parts a too-long source was
 	// answered in, 0 when it went whole.
@@ -43,6 +47,8 @@ type Session struct {
 	// Operator marks a session about the app's own settings; its
 	// follow-ups stay in operator mode.
 	Operator bool
+	// Destination identifies the service that received the conversation.
+	Destination string
 }
 
 // New starts a session in m with source as its first request.
@@ -72,6 +78,9 @@ func (s *Session) Retry() {
 func (s *Session) Messages() []llm.Message {
 	msgs := make([]llm.Message, 0, 2*len(s.Turns))
 	for i, t := range s.Turns {
+		if t.Local || strings.TrimSpace(t.Ask) == "" || i < len(s.Turns)-1 && strings.TrimSpace(t.Reply) == "" {
+			continue
+		}
 		msgs = append(msgs, llm.Message{Role: llm.RoleUser, Content: t.Ask})
 		if i < len(s.Turns)-1 {
 			msgs = append(msgs, llm.Message{Role: llm.RoleAssistant, Content: t.Reply})

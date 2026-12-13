@@ -62,6 +62,10 @@ $head
   auto_updates true$needs
   depends_on macos: :sequoia
 
+  preflight do
+    odie \"Kami 需要 macOS 15.2 或更新版本\" if MacOS.version == :sequoia && MacOS.full_version < \"15.2\"
+  end
+
   app \"Kami.app\"
 
   uninstall quit: \"dev.umupa.kami\"

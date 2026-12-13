@@ -24,14 +24,15 @@ func TestDoubleTap(t *testing.T) {
 		want  []int // indexes of the steps that complete a double tap
 	}{
 		{"tap tap", []step{{0, opt, false}, {60, 0, false}, {150, opt, false}, {220, 0, false}}, []int{3}},
-		{"too slow", []step{{0, opt, false}, {60, 0, false}, {250, opt, false}, {320, 0, false}}, nil},
+		{"relaxed", []step{{0, opt, false}, {60, 0, false}, {250, opt, false}, {420, 0, false}}, []int{3}},
+		{"too slow", []step{{0, opt, false}, {60, 0, false}, {250, opt, false}, {451, 0, false}}, nil},
 		{"key between", []step{{0, opt, false}, {60, 0, false}, {100, 0, true}, {150, opt, false}, {220, 0, false}}, nil},
 		{"key while held", []step{{0, opt, false}, {30, opt, true}, {60, 0, false}, {150, opt, false}, {220, 0, false}}, nil},
 		{"other modifier joins", []step{{0, opt, false}, {20, opt | ctl, false}, {40, opt, false}, {60, 0, false}, {150, opt, false}, {220, 0, false}}, nil},
 		{"other modifier", []step{{0, ctl, false}, {60, 0, false}, {150, ctl, false}, {220, 0, false}}, nil},
 		{"three taps fire once", []step{{0, opt, false}, {50, 0, false}, {100, opt, false}, {150, 0, false}, {200, opt, false}, {250, 0, false}}, []int{3}},
 		{"two double taps", []step{{0, opt, false}, {50, 0, false}, {100, opt, false}, {150, 0, false}, {600, opt, false}, {650, 0, false}, {700, opt, false}, {750, 0, false}}, []int{3, 7}},
-		{"slow first tap restarts", []step{{0, opt, false}, {400, 0, false}, {450, opt, false}, {500, 0, false}, {550, opt, false}, {600, 0, false}}, []int{5}},
+		{"slow first tap restarts", []step{{0, opt, false}, {500, 0, false}, {550, opt, false}, {600, 0, false}, {650, opt, false}, {700, 0, false}}, []int{5}},
 		{"ignored modifier changes", []step{{0, opt, false}, {20, opt, false}, {60, 0, false}, {80, 0, false}, {150, opt, false}, {220, 0, false}}, []int{5}},
 	}
 	for _, tt := range tests {

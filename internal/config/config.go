@@ -31,7 +31,7 @@ type Config struct {
 	// Theme names the colors: "auto" follows the system's appearance.
 	Theme  string  `json:"theme,omitempty"`
 	Themes []Theme `json:"themes,omitempty"`
-	// Font only accepts "caskaydia"; the family is bundled with the app.
+	// Font only accepts "caskaydia"; a legacy spelling for the system font.
 	// FontSize is the body size in points; other sizes scale with it.
 	Font     string  `json:"font,omitempty"`
 	FontSize float32 `json:"fontSize,omitempty"`

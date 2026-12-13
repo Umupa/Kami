@@ -145,3 +145,77 @@ func TestStatusMenuItem(t *testing.T) {
 		}
 	})
 }
+
+func TestSharedMenuObserverLifecycle(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	for range 3 {
+		var stops []func()
+		var observer objc.ID
+		add := func(stop func(), err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stops = append(stops, stop)
+			if observer == 0 {
+				observer = menuItems.observer
+			}
+			if observer == 0 || menuItems.observer != observer {
+				t.Fatal("registrations did not share one observer")
+			}
+		}
+		for _, title := range []string{"check", "copy", "restart", "show", "hide"} {
+			add(InstallMenuItemSymbol(title, "circle"))
+		}
+		add(InstallMenuItemBadge("check", "1"))
+		for _, title := range []string{"status", "config", "update"} {
+			s, err := WatchStatusMenuItem(title)
+			add(s.Close, err)
+		}
+		if len(stops) != 9 || len(menuItems.routes) != 8 || len(menuItems.routes["check"]) != 2 {
+			t.Fatal("unexpected route count")
+		}
+
+		withPool(func() {
+			menu := send(send(class("NSMenu"), "alloc"), "initWithTitle:", nsString("Kami"))
+			defer send(menu, "release")
+			insert := func(label string) objc.ID {
+				return send(menu, "insertItemWithTitle:action:keyEquivalent:atIndex:", nsString(label), 0, nsString(""), 0)
+			}
+			first := insert("check")
+			if send(first, "image") == 0 || send(first, "badge") == 0 {
+				t.Fatal("symbol and badge did not share a title")
+			}
+			send(first, "setImage:", 0)
+			insert("unrelated")
+			if send(first, "image") != 0 {
+				t.Fatal("insertion reapplied the symbol to an older item")
+			}
+			stops[0]()
+			second := insert("check")
+			if send(second, "image") != 0 || send(second, "badge") == 0 {
+				t.Fatal("stopping a symbol affected another registration")
+			}
+			calls := 0
+			stop := onMenuItemAdded("check", func(objc.ID) { calls++ })
+			for range 12 {
+				insert("check")
+			}
+			stop()
+			if calls != 12 {
+				t.Fatalf("12 insertions delivered %d callbacks", calls)
+			}
+		})
+		for _, stop := range stops {
+			if menuItems.observer != observer {
+				t.Fatal("observer removed before the last cleanup")
+			}
+			stop()
+			stop()
+		}
+		if menuItems.observer != 0 || menuItems.routes != nil {
+			t.Fatal("cleanup retained the observer or routes")
+		}
+	}
+}

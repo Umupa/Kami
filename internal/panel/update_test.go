@@ -3,7 +3,6 @@ package panel
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -51,8 +50,7 @@ func TestUpdateOfferedAsThePanelOpens(t *testing.T) {
 	}
 	uh.snapshot("update")
 
-	// Tab moves along the bar; Enter takes the choice.
-	uh.tt.Key(0, ui.KeyTab)
+	// The default action never installs or restarts.
 	uh.tt.Key(0, ui.KeyEnter)
 	uh.tt.Frame()
 	if strings.Join(uh.calls, ",") != "later" || uh.p.updating {
@@ -72,18 +70,19 @@ func TestUpdateInstallsAndRestartsWhileThePanelIsUp(t *testing.T) {
 	uh := newUpdateHarness(t)
 	uh.p.openUpdate()
 	uh.tt.Frame()
+	uh.tt.Key(ui.Shift, ui.KeyTab)
 	uh.tt.Key(0, ui.KeyEnter)
 	uh.tt.Frame()
 	if strings.Join(uh.calls, ",") != "install" || !uh.tt.HasText("下载中…") {
 		t.Fatalf("calls %q, texts %q: want the download under way", uh.calls, uh.tt.Texts())
 	}
 	uh.state.Progress = 0.42
-	uh.tt.Advance(200e6)
+	uh.tt.Frame()
 	if !uh.tt.HasText("下载中 42%") {
 		t.Fatalf("texts %q: want the progress", uh.tt.Texts())
 	}
 	uh.state.Phase = UpdateReady
-	uh.tt.Advance(200e6)
+	uh.tt.Frame()
 	if strings.Join(uh.calls, ",") != "install,restart" {
 		t.Errorf("calls %q: want the restart the user asked for", uh.calls)
 	}
@@ -98,6 +97,7 @@ func TestUpdateReadyAfterLeavingWaitsForTheUser(t *testing.T) {
 	if !uh.tt.HasText("Kami 0.2.0 已安装") || !uh.tt.HasText("立即重启") || len(uh.calls) > 0 {
 		t.Fatalf("texts %q, calls %q: want the restart offered, not done", uh.tt.Texts(), uh.calls)
 	}
+	uh.tt.Key(ui.Shift, ui.KeyTab)
 	uh.tt.Key(0, ui.KeyEnter)
 	uh.tt.Frame()
 	uh.tt.Frame()
@@ -110,7 +110,7 @@ func TestUpdateSkipAndEscape(t *testing.T) {
 	uh := newUpdateHarness(t)
 	uh.p.openUpdate()
 	uh.tt.Frame()
-	uh.tt.Key(ui.Shift, ui.KeyTab) // around to the last
+	uh.tt.Key(0, ui.KeyTab) // select Skip
 	uh.tt.Key(0, ui.KeyEnter)
 	uh.tt.Frame()
 	if strings.Join(uh.calls, ",") != "skip" || uh.p.updating {
@@ -127,7 +127,7 @@ func TestUpdateSkipAndEscape(t *testing.T) {
 
 func TestUpdateNotOfferedDuringSetup(t *testing.T) {
 	uh := newUpdateHarness(t)
-	uh.p.inSetup = true
+	uh.p.setup = &setupPage{}
 	uh.p.offerUpdate()
 	if uh.p.updating {
 		t.Error("the update screen took over the permission step")
@@ -169,7 +169,7 @@ func TestUpdateCommandChecksAndShowsTheVersion(t *testing.T) {
 	}
 
 	uh.state.Phase = UpdateLatest
-	uh.tt.Advance(200 * time.Millisecond)
+	uh.tt.Frame()
 	if !uh.tt.HasText("Kami 0.1.0 已是最新版本") || !uh.tt.HasText("好") {
 		t.Fatalf("texts %q: want the latest version confirmed", uh.tt.Texts())
 	}
@@ -199,7 +199,7 @@ func TestUpdateCheckFailureRetries(t *testing.T) {
 	}
 	// A newer version found by the check takes the screen over.
 	uh.state = UpdateState{Phase: UpdateAvailable, Current: "0.1.0", Version: "0.2.0", Notes: "- 新功能"}
-	uh.tt.Advance(200 * time.Millisecond)
+	uh.tt.Frame()
 	if !uh.tt.HasText("Kami 0.2.0 可以安装") || !uh.tt.HasText("安装并重启") {
 		t.Errorf("texts %q: want the newer version offered", uh.tt.Texts())
 	}

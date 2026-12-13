@@ -364,6 +364,7 @@ func TestNotesTakeTheirOwnHeight(t *testing.T) {
 	h.tt.Type("x")
 	h.tt.Key(0, ui.KeyEnter)
 	h.drain()
+	h.tt.Advance(time.Second)
 	tall := h.p.height
 	h.enterNotes()
 	h.settle()
@@ -437,6 +438,7 @@ func TestPastedImageIsSavedAndLinked(t *testing.T) {
 	// Deleting the note takes its image with it.
 	h.p.saveNote()
 	h.p.deleteNote(h.p.notes.cur)
+	h.drain()
 	if _, err := os.Stat(file); !os.IsNotExist(err) {
 		t.Errorf("image left after its note was deleted: %v", err)
 	}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -27,10 +28,12 @@ import (
 
 // Deps are what the panel works with.
 type Deps struct {
-	Store *config.Store
+	Dismissed bool
+	Store     *config.Store
 	// Client returns the client of a model's format.
-	Client func(config.Model) llm.Client
-	Log    *slog.Logger
+	Client   func(config.Model) llm.Client
+	Discover func(context.Context, bool) ([]llm.Choice, error)
+	Log      *slog.Logger
 	// Demo answers with a canned reply when no model is configured, for
 	// development builds that ask for it.
 	Demo bool
@@ -52,9 +55,12 @@ type Deps struct {
 	Permissions       func() []operator.Permission
 	RequestPermission func(id string)
 	Relaunch          func()
-	// OnSetup, when set, hears the permission step start and end, so that
-	// the app resumes it after a restart (ResumeSetup).
-	OnSetup func(pending bool)
+	OnDismiss         func()
+	Tested            func(Connection)
+	BeginRequest      func(config.Model) func(error)
+	Asked             func(string) bool
+	RevealConfig      func(string)
+	InstallHint       string
 	// Updates is what the panel does about a newer version of Kami.
 	Updates Updates
 	// NotesDir is where a configuration keeps the notes, and Trash moves a
@@ -66,8 +72,9 @@ type Deps struct {
 // Panel is the panel window and its state. Everything but Show, Hide and
 // Toggle runs on the main thread.
 type Panel struct {
-	deps Deps
-	win  *mygo.Window
+	files fileQueue
+	deps  Deps
+	win   *mygo.Window
 	// traceLayoutEnabled opts into geometry-only diagnostics for flicker.
 	traceLayoutEnabled bool
 	// post runs a function on the main thread and draws a frame: the
@@ -97,7 +104,14 @@ type Panel struct {
 	cfg    *config.Config
 	modes  []mode.Mode
 
-	source string
+	source                                               string
+	sourceText                                           sourceEditor
+	targetSource, targetMine, targetForeign, targetValue string
+	menuCache                                            menuSnapshot
+	streams                                              map[*session.Session]*streamBuffer
+	hidden, reportedBusy                                 bool
+	confirmSession                                       *session.Session
+	confirmDestination                                   string
 	// captureSource keeps unedited OCR material out of the command parser.
 	captureSource string
 	// lastImport is the selection last brought in, so that importing it
@@ -113,17 +127,14 @@ type Panel struct {
 	sparkles       []sparkle
 	follow         string
 	// modeIdx is the current mode, len(modes) for notes.
-	modeIdx int
-	notes   notes
-	sess    *session.Session
-	cancel  context.CancelFunc
-	// said is the text of the app's own reply last shown (greet).
-	said string
-	// inSetup is set during the permission step, and heldOpen while the
-	// panel stays up as the user works elsewhere: in a coding agent, or in
-	// System Settings.
-	inSetup  bool
-	heldOpen bool
+	modeIdx                  int
+	notes                    notes
+	sess                     *session.Session
+	cancel                   context.CancelFunc
+	setup                    *setupPage
+	setupDismissed, heldOpen bool
+	connection               Connection
+	shortcutWarning          string
 	// updating is set while the update screen shows; updateIdx is its
 	// chosen item, focusUpdate asks for its keyboard focus, and
 	// updateConfirmed is set once the user asked for the restart while
@@ -131,6 +142,7 @@ type Panel struct {
 	// range updateScroll measures, and goes back to leastBeforeUpdate as
 	// the screen closes.
 	updating          bool
+	updatePhase       UpdatePhase
 	updateIdx         int
 	focusUpdate       bool
 	updateConfirmed   bool
@@ -298,9 +310,12 @@ func New(d Deps) *Panel {
 	// at once the next time.
 	// Quitting must still close it, or the app could not quit.
 	quitting := false
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		if !p.flushFiles(mygo.App.Quit) {
+			e.PreventDefault()
+			return
+		}
 		quitting = true
-		p.saveNote()
 	})
 	p.win.OnClose(func(e *mygo.CloseEvent) {
 		if quitting {
@@ -329,11 +344,20 @@ func New(d Deps) *Panel {
 		d.Log.Debug("panel blur")
 		p.win.Hide()
 	})
-	p.win.OnFocus(func() { d.Log.Debug("panel focus") })
-	p.win.OnShow(func() { d.Log.Debug("panel shown", "bounds", p.win.Bounds()) })
+	p.win.OnFocus(func() { p.heldOpen = false; p.applyLevel(); p.refreshPermissions(); p.win.Invalidate() })
+	p.win.OnShow(func() { p.hidden = false; p.readStream(); d.Log.Debug("panel shown", "bounds", p.win.Bounds()) })
 	p.win.OnHide(func() {
+		p.hidden = true
+		p.readStream()
 		d.Log.Debug("panel hidden")
+		p.updateConfirmed = false
 		p.leaveNote()
+		if p.setup != nil {
+			p.setup.draft.APIKey = ""
+			if !p.setup.saving {
+				p.setup.invalidate()
+			}
+		}
 	})
 	p.post = p.win.Update
 	// Resizing re-enters layout, so it waits until the view has been built.
@@ -354,15 +378,12 @@ func New(d Deps) *Panel {
 		}
 	}}
 	p.resize = func(r mygo.Rectangle) { sizer.set(r.Height) }
-	d.Store.Subscribe(func(s config.Snapshot) {
-		p.post(func() { p.applyConfig(s.Config) })
-	})
 	return p
 }
 
 // newPanel returns a panel without a window, as tests drive it.
 func newPanel(d Deps) *Panel {
-	p := &Panel{deps: d, list: newList(), post: func(fn func()) { fn() }, resize: func(mygo.Rectangle) {}, writeClipboard: mygo.Clipboard.WriteText, writeRich: writeRich,
+	p := &Panel{deps: d, setupDismissed: d.Dismissed, list: newList(), post: func(fn func()) { fn() }, resize: func(mygo.Rectangle) {}, writeClipboard: mygo.Clipboard.WriteText, writeRich: writeRich,
 		hideWindow: func() {},
 		background: func(fn func()) { go fn() },
 		openURL:    func(url string) { _ = mygo.Shell.OpenExternal(url) },
@@ -407,6 +428,7 @@ func (p *Panel) Show() {
 	p.ask(p.place.bounds(p.height).Height)
 	p.win.SetBounds(p.place.bounds(p.height))
 	p.greet()
+	p.refreshPermissions()
 	// A restart asked for and left behind waits for the next ask.
 	p.updateConfirmed = false
 	p.offerUpdate()
@@ -416,6 +438,8 @@ func (p *Panel) Show() {
 	// orderFrontRegardless puts it at the front of its level all the same.
 	p.win.ShowInactive()
 	switch {
+	case p.setup != nil:
+		p.setup.focus = true
 	case p.noteMode():
 		p.notes.focusNote, p.notes.listOpen = true, false
 	case p.operatorSession():
@@ -517,6 +541,13 @@ func (p *Panel) Notify(notice string) {
 // Hide hides the panel. A request in progress goes on.
 func (p *Panel) Hide() { p.hideWindow() }
 
+// ApplyConfig is called by the same observer that updates the menu.
+func (p *Panel) ApplyConfig(c *config.Config) {
+	p.applyConfig(c)
+	if p.win != nil {
+		p.win.Invalidate()
+	}
+}
 func (p *Panel) applyConfig(c *config.Config) {
 	modes, err := mode.Resolve(c)
 	if err != nil {
@@ -547,32 +578,32 @@ func (p *Panel) applyConfig(c *config.Config) {
 	if p.deps.NotesDir != nil {
 		p.setNotesDir(p.deps.NotesDir(c))
 	}
-	// The panel greets as it shows (Show); here it only keeps what it said
-	// up to date.
-	switch {
-	case arrived:
-		p.connected()
-	case p.greeting():
-		p.greet()
+	if s := p.setup; s != nil && !s.saving {
+		// Configuration and its probe can arrive in separate UI callbacks.
+		if c.Model == nil && s.tab == successTab {
+			s.tab = apiTab
+			s.preset(0)
+		}
+		if c.Model != nil && (s.tab == agentTab || arrived && s.tab == apiTab && s.draft.APIKey == "") {
+			s.invalidate()
+			s.awaiting = true
+			s.original = p.deps.Store.Original()
+			s.loadModel(c.Model)
+		}
 	}
 }
 
-// run starts a new session with the source in the current mode. With no
-// model to send it to, it copies the prompt that configures one, and the
-// source waits.
+// run opens the model form without consuming unconfigured input.
 func (p *Panel) run() {
 	if p.unconfigured() {
+		if request, ok := operator.Leading(p.source); !p.capturedSource() && ok && request == "" {
+			p.runOperator("")
+			return
+		}
 		if !themeTyped(p.source) || p.capturedSource() {
-			p.copyTurn(-1)
+			p.OpenModel()
 		}
 		return
-	}
-	if p.welcoming() && p.permissionStep() {
-		return
-	}
-	if p.inSetup {
-		// Using Kami ends the step, granted or not.
-		p.endSetup()
 	}
 	if request, ok := operator.Leading(p.source); ok && !p.capturedSource() {
 		p.runOperator(request)
@@ -617,8 +648,6 @@ func (p *Panel) copyableTurn() bool {
 	}
 	t := p.sess.Last()
 	switch {
-	case p.greeting() && p.unconfigured():
-		return p.agentPrompt() != ""
 	case t.Status == session.Failed && t.Reply == "" && fixable(t.Err):
 		return p.agentPrompt() != ""
 	default:
@@ -646,6 +675,9 @@ func (p *Panel) send() {
 	if p.sess == nil || p.sess.Busy() || ask == "" {
 		return
 	}
+	if !p.confirmHistory() {
+		return
+	}
 	p.sess.FollowUp(ask)
 	p.follow = ""
 	// A follow-up goes to the end, wherever the user had scrolled.
@@ -658,8 +690,41 @@ func (p *Panel) retry() {
 	if p.sess == nil || p.sess.Busy() {
 		return
 	}
+	if !p.confirmHistory() {
+		return
+	}
 	p.sess.Retry()
 	p.start()
+}
+
+func (p *Panel) destination() string {
+	if m := p.cfg.Model; m != nil {
+		return m.Endpoint + "\n" + m.Model
+	}
+	return ""
+}
+
+func (p *Panel) confirmHistory() bool {
+	d := p.destination()
+	if p.unconfigured() {
+		p.OpenModel()
+		return false
+	}
+	if p.sess.Destination != "" && p.sess.Destination != d {
+		if p.confirmSession != p.sess || p.confirmDestination != d {
+			p.confirmSession, p.confirmDestination = p.sess, d
+			u, err := url.Parse(p.cfg.Model.Endpoint)
+			if err != nil {
+				p.OpenModel()
+				return false
+			}
+			p.notice = "模型已更换。再次确认将把这段对话发送到 " + u.Hostname() + "。"
+			return false
+		}
+		p.notice = ""
+	}
+	p.confirmSession, p.confirmDestination = nil, ""
+	return true
 }
 
 // stop ends the request in progress; what came so far stays.
@@ -673,7 +738,7 @@ func (p *Panel) stop() {
 // reset starts over with an empty source.
 func (p *Panel) reset() {
 	p.clearResults()
-	p.source, p.follow = "", ""
+	p.source, p.follow, p.notice = "", "", ""
 	p.least = 0
 	p.captureSource = ""
 	p.sourceIn.Focus()
@@ -681,6 +746,10 @@ func (p *Panel) reset() {
 }
 
 func (p *Panel) setBusy(busy bool) {
+	if busy == p.reportedBusy {
+		return
+	}
+	p.reportedBusy = busy
 	if p.deps.OnBusy != nil {
 		p.deps.OnBusy(busy)
 	}
@@ -698,30 +767,65 @@ func (p *Panel) start() {
 	switch {
 	case p.cfg.Model != nil:
 		model = *p.cfg.Model
+		if model.Auth != config.AuthNone && model.APIKey == "" {
+			p.finish(sess, turn, &llm.Error{Kind: llm.KindConfig, Status: 401}, nil)
+			return
+		}
 		client = p.deps.Client(model)
 	case p.deps.Demo:
 		client = llm.Demo{}
 	default:
-		p.finish(sess, turn, errNoModel)
+		p.finish(sess, turn, errNoModel, nil)
 		return
 	}
-	system := mode.System(sess.Mode, p.cfg)
-	if sess.Operator {
-		system = operator.System(p.deps.Operator.State())
+	var report func(error)
+	if p.deps.BeginRequest != nil {
+		report = p.deps.BeginRequest(model)
 	}
-	req := llm.Request{Model: model, Key: model.APIKey, System: system, Messages: sess.Messages()}
-	material := sess.Mode.Input == config.InputMaterial
+	cfg, m := p.cfg, sess.Mode
+	var state operator.State
+	var before []byte
+	isOperator := sess.Operator
+	if isOperator {
+		if p.deps.Operator.State != nil {
+			state = p.deps.Operator.State()
+		}
+		state.Question = sess.Last().Ask
+		before = p.deps.Store.Original()
+	}
+	sess.Destination = p.destination()
+	req := llm.Request{Model: model, Key: model.APIKey, Messages: sess.Messages()}
+	material := m.Input == config.InputMaterial
 	ctx, cancel := context.WithCancel(context.Background())
-	p.cancel = cancel
+	stopped := false
+	p.cancel = func() { stopped = true; cancel() }
+	if p.streams == nil {
+		p.streams = make(map[*session.Session]*streamBuffer)
+	}
+	stream := &streamBuffer{visible: !p.hidden && p.setup == nil && !p.updating}
+	if p.win != nil {
+		stream.wake = p.win.Invalidate
+	}
+	p.streams[sess] = stream
 	p.setBusy(true)
+	started := time.Now()
+	if u, e := url.Parse(model.Endpoint); e == nil {
+		sess.Last().Host = u.Hostname()
+	}
 	go func() {
 		defer cancel()
+		if isOperator {
+			req.System = operator.System(state)
+		} else {
+			req.System = mode.System(m, cfg)
+		}
 		replied := false
 		emit := func(text string) {
-			replied = true
-			p.post(func() {
-				sess.Turns[turn].Reply += text
-			})
+			if ctx.Err() != nil {
+				return
+			}
+			replied = replied || text != ""
+			stream.append(text)
 		}
 		send := func(ctx context.Context, msgs []llm.Message, onText func(string)) error {
 			r := req
@@ -749,9 +853,24 @@ func (p *Panel) start() {
 			}
 		}
 		p.post(func() {
+			if p.streams[sess] != stream {
+				return
+			}
+			delete(p.streams, sess)
+			if stopped {
+				err = context.Canceled
+			}
 			t := &sess.Turns[turn]
+			t.Elapsed = time.Since(started)
+			t.Reply = stream.snapshot(false)
+			if p.sess == sess {
+				p.cancel = nil
+			}
 			t.Dropped, t.Parts = dropped, parts
-			p.finish(sess, turn, err)
+			if report != nil && !errors.Is(err, context.Canceled) {
+				report(err)
+			}
+			p.finish(sess, turn, err, before)
 		})
 	}()
 }
@@ -767,13 +886,13 @@ func fitContext(req llm.Request, m config.Model) ([]llm.Message, int) {
 }
 
 // finish records how a turn ended.
-func (p *Panel) finish(sess *session.Session, turn int, err error) {
+func (p *Panel) finish(sess *session.Session, turn int, err error, before []byte) {
 	t := &sess.Turns[turn]
 	defer func() { p.setBusy(p.busy()) }()
 	if sess.Operator {
 		defer func() {
 			if t.Status == session.Done {
-				p.finishOperator(t)
+				p.finishOperator(t, before)
 			} else {
 				t.Reply = operator.Visible(t.Reply)
 			}
@@ -816,4 +935,12 @@ func (p *Panel) paletteFor(name string, dark bool) *design.Palette {
 		return pal
 	}
 	return design.For(name, dark)
+}
+
+func (p *Panel) Pinned() bool { return p.pinned }
+func (p *Panel) ShortcutWarning(message string) {
+	p.shortcutWarning = message
+	if p.win != nil {
+		p.win.Invalidate()
+	}
 }

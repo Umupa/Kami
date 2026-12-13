@@ -65,7 +65,7 @@ func TestDesignSnapshots(t *testing.T) {
 func TestThemePicker(t *testing.T) {
 	var applied []string
 	h := newHarness(t, script{})
-	h.p.deps.Operator.Apply = func(ops []config.Op) ([]config.Change, error) {
+	h.p.deps.Operator.Apply = func(_ []byte, ops []config.Op) ([]config.Change, error) {
 		applied = append(applied, string(ops[0].Value))
 		return nil, nil
 	}
@@ -102,7 +102,7 @@ func TestFontSize(t *testing.T) {
 	h := newHarness(t, script{pieces: []string{designReply}})
 	h.p.place = placeOn(mygo.Rectangle{Width: 1440, Height: 1500})
 	h.tt.SetSize(820, 1100)
-	h.p.deps.Operator.Apply = func(ops []config.Op) ([]config.Change, error) {
+	h.p.deps.Operator.Apply = func(_ []byte, ops []config.Op) ([]config.Change, error) {
 		applied = append(applied, ops...)
 		return nil, nil
 	}
@@ -119,7 +119,7 @@ func TestFontSize(t *testing.T) {
 	h.tt.Type("hello")
 	h.tt.Key(0, ui.KeyEnter)
 	h.drain()
-	h.snapshot("font-caskaydia")
+	h.snapshot("font-system")
 	h.tt.Key(ui.Cmd, ui.Key0)
 	h.tt.Frame()
 	if h.p.sz.Body != 13.5 {
@@ -207,7 +207,10 @@ func TestCustomThemeRenderingAndPicker(t *testing.T) {
 		t.Fatal("closing preview did not restore theme")
 	}
 	var applied string
-	h.p.deps.Operator.Apply = func(ops []config.Op) ([]config.Change, error) { applied = string(ops[0].Value); return nil, nil }
+	h.p.deps.Operator.Apply = func(_ []byte, ops []config.Op) ([]config.Change, error) {
+		applied = string(ops[0].Value)
+		return nil, nil
+	}
 	items[1].take(h.p, func(text string) { h.p.source = text })
 	h.tt.Frame()
 	if applied != `"my-night"` || h.p.cfg.Theme != "my-night" || h.p.pal != pal {
@@ -220,4 +223,42 @@ func TestCustomThemeRenderingAndPicker(t *testing.T) {
 	if h.p.pal == pal || h.p.pal.Accent != ui.Hex("#FFFFFF") {
 		t.Fatal("config update did not rebuild palette")
 	}
+}
+
+func TestBuiltInAppearances(t *testing.T) {
+	for _, name := range config.Themes {
+		if name == "auto" {
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, script{pieces: []string{"## 三件事\n\n- 早上读书 📚\n- 午后散步\n- 晚上写 `notes.md`"}})
+			h.p.cfg.Theme = name
+			h.p.cfg.Background = "solid"
+			h.tt.SetSize(800, 410)
+			h.tt.Frame()
+			h.p.source = "Summarize my day."
+			h.p.run()
+			h.drain()
+			if h.p.pal != design.Themes[name] || !h.tt.HasText("追问") {
+				t.Fatal("missing theme or result")
+			}
+			h.snapshot("palette-" + name)
+		})
+	}
+}
+
+func TestSmallTypeOnVibrantPanel(t *testing.T) {
+	h := newHarness(t, script{pieces: []string{designReply}})
+	h.p.cfg.Theme = "auto"
+	h.p.cfg.Background = "blur"
+	h.p.cfg.FontSize = config.MinFontSize
+	h.tt.SetSize(480, 480)
+	h.p.place.maxHeight = 480
+	h.tt.SetDark(true)
+	h.tt.SetVibrancy(true)
+	h.tt.Frame()
+	h.p.source = "记录今天的进展 ✨"
+	h.p.run()
+	h.drain()
+	h.snapshot("small-vibrant")
 }

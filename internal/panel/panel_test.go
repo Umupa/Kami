@@ -62,9 +62,6 @@ func newHarness(t *testing.T, client llm.Client) *harness {
 // newHarnessWith drives a panel on config.json as given.
 func newHarnessWith(t *testing.T, client llm.Client, configJSON string) *harness {
 	t.Helper()
-	if err := design.LoadFont(); err != nil {
-		t.Fatal(err)
-	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, config.FileName)
 	if err := os.WriteFile(path, []byte(configJSON), 0o600); err != nil {
@@ -116,7 +113,7 @@ func (h *harness) drain() {
 			fn()
 		}
 		h.tt.Frame()
-		if !h.p.busy() {
+		if !h.p.busy() && len(h.p.files.jobs) == 0 {
 			h.settle()
 			return
 		}
@@ -435,11 +432,11 @@ func TestHeightGrowsOnlyInSteps(t *testing.T) {
 
 	// Streaming in, a line at a time, the window grows a few lines at a
 	// time.
-	turn := h.p.sess.Last()
+	stream := h.p.streams[h.p.sess]
 	h.sizes = nil
 	const lines = 12
 	for range lines {
-		turn.Reply += "a line\n\n"
+		stream.append("a line\n\n")
 		for range 4 {
 			h.tt.Advance(16 * time.Millisecond)
 			h.tt.Frame()
@@ -820,9 +817,9 @@ func TestLateResizesAreNotTheUsers(t *testing.T) {
 	h.tt.Key(0, ui.KeyEnter)
 	h.tt.Frame()
 	h.sizes = nil
-	turn := h.p.sess.Last()
+	stream := h.p.streams[h.p.sess]
 	for range 6 {
-		turn.Reply += "a line\n\n"
+		stream.append("a line\n\n")
 		h.tt.Advance(16 * time.Millisecond)
 		h.tt.Frame()
 	}
@@ -865,9 +862,9 @@ func TestFollowUpStaysInALaggingWindow(t *testing.T) {
 	// resized it yet.
 	h.tt.SetSize(800, h.p.height)
 	window := h.p.height
-	turn := h.p.sess.Last()
+	stream := h.p.streams[h.p.sess]
 	for range 10 {
-		turn.Reply += "## 标题\n一行\n\n"
+		stream.append("## 标题\n一行\n\n")
 		h.tt.Advance(16 * time.Millisecond)
 		h.tt.Frame()
 		f, ok := h.tt.Find("追问")

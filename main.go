@@ -4,6 +4,8 @@
 package main
 
 import (
+	_ "embed"
+	"encoding/json"
 	"fmt"
 	"os"
 
@@ -13,20 +15,35 @@ import (
 	"github.com/Umupa/Kami/internal/cli"
 )
 
+//go:embed mygo.json
+var manifest []byte
+
+func version() string {
+	if v := mygo.App.Version(); v != "" {
+		return v
+	}
+	// Plain go builds have no app bundle or MyGo linker metadata.
+	var info struct{ Version string }
+	if json.Unmarshal(manifest, &info) != nil || info.Version == "" {
+		return "dev"
+	}
+	return info.Version
+}
+
 func main() {
-	if len(os.Args) > 1 && cli.Handles(os.Args[1]) {
-		dir, err := mygo.App.Path(mygo.PathUserData)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+	if args := cli.CommandArgs(os.Args[1:]); len(args) > 0 {
+		if args[0] == "check" {
+			app.ConfigureNetwork()
 		}
 		os.Exit(cli.Run(&cli.Env{
-			ConfigDir: dir,
-			Stdin:     os.Stdin,
-			Stdout:    os.Stdout,
-			Stderr:    os.Stderr,
-		}, os.Args[1:]))
+			Version:  version(),
+			UserData: func() (string, error) { return mygo.App.Path(mygo.PathUserData) },
+			Stdin:    os.Stdin,
+			Stdout:   os.Stdout,
+			Stderr:   os.Stderr,
+		}, args))
 	}
+	app.ConfigureNetwork()
 	if err := app.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

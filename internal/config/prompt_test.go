@@ -66,13 +66,7 @@ func TestAgentPromptIsTheSameInEveryState(t *testing.T) {
 		"- 已经可用 → 告诉我一声，问我想调整什么",
 		"一次只问一个问题，给编号选项",
 		"2. 没有 Key，但有订阅",
-		"用 magpie（https://github.com/yetone/magpie）",
-		"http://127.0.0.1:3425",
-		"我同意后再安装",
-		"你用 pbpaste 读出来，直接写进 model.apiKey",
-		"## 选模型",
-		"优先选便宜、快、不带思考的模型，比如 DeepSeek、GPT 的 mini / nano 系列、`gpt6-luna`",
-		"Claude Haiku 这类模型单价高出不少，除非我点名要，不要默认选它",
+		"magpie 网关", "http://127.0.0.1:3425", "手动完成", "## 选模型", "auth: \"none\"", "完整请求地址", "密钥框",
 	} {
 		if !strings.Contains(want, step) {
 			t.Errorf("prompt does not say %q:\n%s", step, want)
@@ -82,8 +76,8 @@ func TestAgentPromptIsTheSameInEveryState(t *testing.T) {
 
 func TestAgentPromptSendsUserBack(t *testing.T) {
 	for _, tc := range []struct{ shortcuts, want string }{
-		{``, "回到 Kami，按 ⌥Space 打开面板，输入一段文字按 ⏎ 试一次。"},
-		{`,"shortcuts":{"panel":"none"}`, "回到 Kami，从菜单栏打开面板，输入一段文字按 ⏎ 试一次。"},
+		{``, "回到 Kami，按 ⌥Space 打开面板，查看真实检测结果。"},
+		{`,"shortcuts":{"panel":"none"}`, "回到 Kami，从菜单栏打开面板，查看真实检测结果。"},
 	} {
 		prompt := AgentPrompt(PromptInput{Exe: "/bin/Kami", Dir: t.TempDir(), Config: decodeFor(t, `{"version":1`+tc.shortcuts+`}`)})
 		if !strings.Contains(prompt, tc.want) {

@@ -48,7 +48,11 @@ func Prepare(dir string) error {
 	if err != nil {
 		return err
 	}
-	return WriteFile(path, data)
+	err = writeAtomic(path, data, true)
+	if errors.Is(err, fs.ErrExist) {
+		return os.Chmod(path, 0600)
+	}
+	return err
 }
 
 // Encode formats c the way the app writes config.json.
@@ -62,7 +66,9 @@ func Encode(c *Config) ([]byte, error) {
 
 // WriteFile replaces path atomically, so that the watcher and other readers
 // never see half a file.
-func WriteFile(path string, data []byte) error {
+func WriteFile(path string, data []byte) error { return writeAtomic(path, data, false) }
+
+func writeAtomic(path string, data []byte, exclusive bool) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
 	if err != nil {
 		return err
@@ -78,6 +84,9 @@ func WriteFile(path string, data []byte) error {
 	}
 	if err := tmp.Close(); err != nil {
 		return err
+	}
+	if exclusive {
+		return os.Link(tmp.Name(), path)
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("replace %s: %w", filepath.Base(path), err)

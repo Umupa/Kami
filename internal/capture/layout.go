@@ -28,30 +28,39 @@ func recognizedText(lines []macos.Line) string {
 	if len(rows) == 0 {
 		return ""
 	}
+	if len(rows) == 1 {
+		return rows[0].text
+	}
 	heights := make([]float64, len(rows))
 	edge := 0.0
+	size := len(rows) - 1
 	for i, r := range rows {
 		heights[i] = r.height()
 		edge = max(edge, r.right)
+		size += len(r.text)
 	}
 	slices.Sort(heights)
 	lineHeight := heights[len(heights)/2]
 
-	text := rows[0].text
-	for i := 1; i < len(rows); i++ {
-		if authorBreak(rows[i-1], rows[i], lineHeight, edge) {
-			text += "\n" + rows[i].text
+	var text strings.Builder
+	text.Grow(size)
+	for i, r := range rows[:len(rows)-1] {
+		next := rows[i+1]
+		if authorBreak(r, next, lineHeight, edge) {
+			text.WriteString(r.text)
+			text.WriteByte('\n')
 		} else {
-			text = rejoin(text, rows[i].text)
+			writeWrapped(&text, r.text, next.text)
 		}
 	}
-	return strings.TrimSpace(text)
+	text.WriteString(rows[len(rows)-1].text)
+	return text.String()
 }
 
 // readingRows groups lines whose vertical centers are within half a line of
 // each other, top to bottom.
 func readingRows(lines []macos.Line) []row {
-	var kept []macos.Line
+	kept := make([]macos.Line, 0, len(lines))
 	for _, l := range lines {
 		if l.Text = strings.TrimSpace(l.Text); l.Text != "" {
 			kept = append(kept, l)
@@ -60,20 +69,23 @@ func readingRows(lines []macos.Line) []row {
 	center := func(l macos.Line) float64 { return l.Box.Y + l.Box.H/2 }
 	slices.SortStableFunc(kept, func(a, b macos.Line) int { return cmp.Compare(center(a), center(b)) })
 
-	var groups [][]macos.Line
-	for _, l := range kept {
-		if n := len(groups); n > 0 {
-			prev := groups[n-1][len(groups[n-1])-1]
-			if math.Abs(center(l)-center(prev)) < min(l.Box.H, prev.Box.H)/2 {
-				groups[n-1] = append(groups[n-1], l)
-				continue
+	rows := make([]row, 0, len(kept))
+	for len(kept) > 0 {
+		n := 1
+		for n < len(kept) {
+			prev, l := kept[n-1], kept[n]
+			if math.Abs(center(l)-center(prev)) >= min(l.Box.H, prev.Box.H)/2 {
+				break
 			}
+			n++
 		}
-		groups = append(groups, []macos.Line{l})
-	}
-
-	rows := make([]row, len(groups))
-	for i, g := range groups {
+		g := kept[:n]
+		kept = kept[n:]
+		if n == 1 {
+			l := g[0]
+			rows = append(rows, row{text: l.Text, left: l.Box.X, top: l.Box.Y, right: l.Box.X + l.Box.W, bottom: l.Box.Y + l.Box.H})
+			continue
+		}
 		slices.SortStableFunc(g, func(a, b macos.Line) int { return cmp.Compare(a.Box.X, b.Box.X) })
 		words := make([]string, len(g))
 		r := row{left: math.Inf(1), top: math.Inf(1), right: math.Inf(-1), bottom: math.Inf(-1)}
@@ -83,7 +95,7 @@ func readingRows(lines []macos.Line) []row {
 			r.right, r.bottom = max(r.right, l.Box.X+l.Box.W), max(r.bottom, l.Box.Y+l.Box.H)
 		}
 		r.text = strings.Join(words, " ")
-		rows[i] = r
+		rows = append(rows, r)
 	}
 	return rows
 }
@@ -130,19 +142,26 @@ func listItem(text string) bool {
 	return false
 }
 
-// rejoin continues text with a wrapped line: directly next to Chinese or
-// Japanese, without the hyphen of a word split across lines, and otherwise
-// after a space.
-func rejoin(text, next string) string {
+// Look ahead before writing a possible split-word hyphen. A Builder cannot
+// retract bytes without copying the accumulated paragraph.
+func writeWrapped(out *strings.Builder, text, next string) {
 	last, n := utf8.DecodeLastRuneInString(text)
 	first, _ := utf8.DecodeRuneInString(next)
-	if isCJK(last) || isCJK(first) {
-		return text + next
+	space := !isCJK(last) && !isCJK(first)
+	if space && last == '-' && unicode.IsLower(first) {
+		prefix := text[:len(text)-n]
+		before, _ := utf8.DecodeLastRuneInString(prefix)
+		if prefix == "" {
+			before, _ = utf8.DecodeLastRuneInString(out.String())
+		}
+		if unicode.IsLetter(before) {
+			text, space = prefix, false
+		}
 	}
-	if before, _ := utf8.DecodeLastRuneInString(text[:len(text)-n]); last == '-' && unicode.IsLetter(before) && unicode.IsLower(first) {
-		return text[:len(text)-n] + next
+	out.WriteString(text)
+	if space {
+		out.WriteByte(' ')
 	}
-	return text + " " + next
 }
 
 // isCJK reports whether r belongs to a script written without spaces between

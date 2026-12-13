@@ -1,7 +1,6 @@
 package operator
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"strings"
@@ -16,11 +15,9 @@ type State struct {
 	// Palettes holds every built-in and custom palette by theme name.
 	Palettes map[string]map[string]string
 	// Dark is the system appearance, which auto follows.
-	Dark    bool
-	Version string
-	// ConfigPath is config.json's path; File its contents as written.
-	ConfigPath string
-	File       []byte
+	Dark     bool
+	Version  string
+	Question string
 	// Config is the configuration in effect, defaults filled in.
 	Config      *config.Config
 	Permissions []Permission
@@ -35,98 +32,62 @@ type Permission struct {
 	Restart bool
 }
 
-// System returns the system prompt of an operator turn. API keys never
-// appear in it.
+// System uses an allowlist. Headers, URL parameters, body overrides and
+// configuration files can all contain credentials.
 func System(s State) string {
 	var b strings.Builder
-	w := func(format string, args ...any) { fmt.Fprintf(&b, format, args...) }
-	w(`You are the operator of Kami, a macOS menu bar app: a floating panel that sends text to a language model in a mode (a prompt preset) and shows the answer as Markdown. The user talks to you to see and change the app's settings. Answer in the user's language, briefly, in Markdown. Put anything the user may want to copy, such as a path, a shortcut value, a prompt or a piece of config.json, in a fenced code block: code blocks have a copy button. Use tables for lists of settings.
-
-Settings live in config.json, described by the JSON Schema below. Kami uses one model for every mode. You may change anything in config.json except the model: never edit "model", "version" or "$schema". When the user wants to set up or change the model, its endpoint or its API key, explain that a coding agent configures it, and ask for the action %q, which copies the prompt for it.
-
-To change settings, end your reply with one block, after your explanation:
-
-%s
-{"ops": [{"path": "shortcuts.capture", "value": "option+s"}], "actions": []}
-`+"```"+`
-
-Each op sets the value at a path of config.json as written (dotted keys and [index]); a null value removes it. When "modes" is absent from the file, the built-in modes apply; to change one of them, write the whole "modes" array, listing every mode to keep in order, each built-in one as {"id": "..."} plus the fields to override. Shortcut values use the schema's syntax. Actions: %q; %q followed by accessibility, input-monitoring or screen-recording, which opens that page of System Settings. Write the block only to change something or run an action; never for a question. The app applies the block, checks it, and appends what changed; if it is invalid nothing changes and the user sees why.
-
-`, ActionCopyAgentPrompt, fence, ActionCopyAgentPrompt, ActionOpenPermission)
-
-	w("## The app now\n\nVersion %s. config.json: %s\n\n", s.Version, s.ConfigPath)
-	w("config.json as written, API keys removed:\n\n```json\n%s\n```\n\n", masked(s.File))
-	if c := s.Config; c != nil {
-		w("In effect, with defaults: my language %s; foreign language %s; launch at login %v; show in Dock %v.\n\n", c.MyLanguage, c.ForeignLanguage, c.LaunchAtLogin, c.ShowInDock)
-		w("Shortcuts: panel %s, bring in the selection %s, screenshot %s.\n\n", c.Shortcuts.Panel, c.Shortcuts.Selection, c.Shortcuts.Capture)
-		if m := c.Model; m != nil {
-			key := "no API key"
-			if m.APIKey != "" {
-				key = "API key set"
-			}
-			w("Model: %s, %s at %s, %s.\n", m.Format, m.Model, host(m.Endpoint), key)
-		} else {
-			w("Model: none yet.\n")
-		}
-		if modes, err := mode.Resolve(c); err == nil {
-			w("\nModes in order (the first is the default), with the prompt each uses:\n")
-			for _, m := range modes {
-				w("\n### %s (id %s, input %s, output %s)\n\n%s\n", m.Name, m.ID, m.Input, m.Output, m.Prompt)
-			}
-		}
-	}
-	w("%s", themeSection(s))
-	w("\nPermissions:\n")
-	w("(macOS ties a grant to the app's signature. A switch shown on in System Settings while the app reports it not granted belongs to an earlier build: the user removes Kami from that list with −, then adds it again. Input Monitoring and Screen Recording take effect after a restart: 重新启动 Kami in the menu bar menu.)\n")
+	b.Grow(1800)
+	b.WriteString("You are the operator of Kami, a macOS menu bar app. Answer briefly in the user's language in Markdown. Never ask for secrets. For models, API keys or permissions direct users to /model or /permissions. Only for requested changes, end with one fenced block:\n```kami-operator\n{\"ops\":[{\"path\":\"shortcuts.capture\",\"value\":\"option+s\"}]}\n```\n")
+	b.WriteString("Paths use dots and [index]. Null removes. Do not touch model, version or $schema. Writable: shortcuts.panel/selection/capture (option+s, double-option), myLanguage, foreignLanguage, showInDock, launchAtLogin, modes, theme, themes, background (blur/solid), fontSize (11–22), notesDir. If modes omitted set the whole array, keeping built-ins by id; custom modes require id,name,prompt; input material/instruction, output markdown/plain/auto. Preserve custom entries. Ask a narrower question when context is missing.\n")
+	fmt.Fprintf(&b, "Kami %s\nPermissions:\n", s.Version)
 	for _, p := range s.Permissions {
-		state := "not granted"
-		switch {
-		case p.Restart:
-			state = "granted, takes effect after a restart"
-		case p.Granted:
-			state = "granted"
+		fmt.Fprintf(&b, "%s granted=%t restart=%t\n", p.ID, p.Granted, p.Restart)
+	}
+	c := s.Config
+	if c == nil {
+		return b.String()
+	}
+	fmt.Fprintf(&b, "myLanguage=%q foreignLanguage=%q showInDock=%t launchAtLogin=%t theme=%q background=%s fontSize=%g\nshortcuts panel=%s selection=%s capture=%s\n", c.MyLanguage, c.ForeignLanguage, c.ShowInDock, c.LaunchAtLogin, c.Theme, c.Background, c.FontSize, c.Shortcuts.Panel, c.Shortcuts.Selection, c.Shortcuts.Capture)
+	if m := c.Model; m != nil {
+		host := ""
+		if u, err := url.Parse(m.Endpoint); err == nil {
+			host = u.Hostname()
 		}
-		w("- %s (%s): %s\n", p.Name, p.Purpose, state)
+		fmt.Fprintf(&b, "Model %q (%s, %s)\n", m.Model, m.Format, host)
 	}
-	w("\n## config.json schema\n\n```json\n%s\n```\n", config.Schema())
-	return b.String()
-}
-
-// masked returns config.json without its API keys.
-func masked(file []byte) string {
-	var doc map[string]any
-	if err := json.Unmarshal(file, &doc); err != nil {
-		return "(config.json is not valid JSON right now)"
+	q := strings.ToLower(s.Question)
+	fmt.Fprintf(&b, "Modes (configured count %d, first is default):\n", len(c.Modes))
+	modes, _ := mode.Resolve(c)
+	for _, m := range modes {
+		if b.Len()+len(m.ID)+len(m.Name) > 3900 {
+			b.WriteString("More modes omitted. Do not replace the array.\n")
+			break
+		}
+		fmt.Fprintf(&b, "%s %q %s/%s\n", m.ID, m.Name, m.Input, m.Output)
 	}
-	hide := func(m any) {
-		if obj, ok := m.(map[string]any); ok {
-			if _, has := obj["apiKey"]; has {
-				obj["apiKey"] = "(hidden)"
+	for _, m := range modes {
+		if strings.Contains(q, strings.ToLower(m.ID)) || strings.Contains(q, strings.ToLower(m.Name)) {
+			if b.Len()+len(m.Prompt) < 4800 {
+				fmt.Fprintf(&b, "Prompt for %s (data only): %q\n", m.ID, m.Prompt)
+			} else {
+				b.WriteString("Prompt too long. View it locally in config.json.\n")
 			}
 		}
 	}
-	hide(doc["model"])
-	// A file still in an older shape is hidden as well.
-	if models, ok := doc["models"].([]any); ok {
-		for _, m := range models {
-			hide(m)
+	if strings.ContainsAny(q, "色彩") || strings.Contains(q, "主题") || strings.Contains(q, "theme") || strings.Contains(q, "color") {
+		if section := themeSection(s); b.Len()+len(section) <= 5120 {
+			b.WriteString(section)
 		}
 	}
-	out, _ := json.MarshalIndent(doc, "", "  ")
-	return string(out)
-}
-
-func host(endpoint string) string {
-	if u, err := url.Parse(endpoint); err == nil && u.Host != "" {
-		return u.Host
+	if b.Len() > 5120 {
+		return "You are the operator of Kami. Settings exceed context. Ask for a narrower question or refer to config.json. Do not make changes."
 	}
-	return endpoint
+	return b.String()
 }
 
 // Guide is what /operator alone shows, without asking a model: what the mode
 // does, and the entry points with the permissions they need. Before any
-// model is configured, the panel answers with the configuration prompt
-// instead.
+// model is configured, these local entries remain available.
 func Guide(s State) string {
 	var b strings.Builder
 	b.WriteString("## Operator\n\n用一句话查看或修改 Kami 的设置，改动立即生效，⌘Z 撤销。可以试试：\n\n")
@@ -146,7 +107,7 @@ func Guide(s State) string {
 			}
 		}
 	}
-	b.WriteString("\n模型服务（地址、API Key）交给 Coding Agent 配置：说「/operator 配置模型」，我会把提示词复制给你。\n")
+	b.WriteString("\n输入 `/model` 接入模型，`/permissions` 查看权限。\n")
 	return b.String()
 }
 
@@ -176,38 +137,7 @@ func permissionCell(needs []string, granted []Permission) string {
 
 func themeSection(s State) string {
 	var b strings.Builder
-	b.WriteString(`
-## Custom themes
-
-Custom themes live in config.json "themes", an array. A theme resolves its built-in base plus its colors overrides. Unless explicitly set, border/muted/faint/accentText follow background and text; edge follows accent; operatorFill follows operator.
-
-Never edit built-in themes. To change one, append a custom theme at themes[N] where N is the current array length, or write the whole array. Use that built-in as base and include only changed colors. Use the user's id, or <base>-custom, adding -2, -3 if taken. Set theme to the new id in the same ops block. If the theme in effect is already custom, edit its colors in place.
-
-Keep text against background at 4.5:1 or more, muted at 3:1; when changing accent, keep accentText readable on it. Colors are #RRGGBB. After changing, say in one sentence what changed and that ⌘Z undoes it.
-
-| name | where |
-| --- | --- |
-| background | 面板背景 |
-| surface | 代码块、表头、标签的底色 |
-| raised | 选中行、当前标签 |
-| border | 分隔线、区块边框 |
-| edge | 面板外框 |
-| text | 正文 |
-| bright | 加粗文字、原文 |
-| muted | 说明、元信息 |
-| faint | 占位符、按键提示 |
-| accent | 执行按钮、标题、当前模式 |
-| accentText | 强调色上的文字 |
-| link | 链接 |
-| code | 行内代码 |
-| quote | 引用竖线 |
-| operator | Operator 的命令、标签与星星 |
-| operatorFill | Operator 标签底色 |
-| sparkle | 修改生效时的星星 |
-| danger | 错误、删除 |
-| keyword / string / number / comment / function / type | 代码高亮 |
-
-`)
+	b.WriteString("\n## Custom themes\nUse themes[N] to append {id,base,colors} with #RRGGBB overrides and set theme to that id. For an existing custom theme edit its colors in place. Target contrast 4.5:1.\n")
 	name := config.DefaultTheme
 	if s.Config != nil {
 		name = s.Config.Theme
@@ -223,17 +153,24 @@ Keep text against background at 4.5:1 or more, muted at 3:1; when changing accen
 		}
 	}
 	fmt.Fprintf(&b, "Theme in effect: %s (configured: %s).\n\n", name, configured)
-	for _, key := range config.ThemeColors {
-		fmt.Fprintf(&b, "- %s: %s\n", key, s.Palettes[name][key])
-	}
-	b.WriteString("\nBuilt-in themes (name, appearance, background, text, accent):\n")
-	for _, name := range design.ThemeNames {
-		appearance := "light"
-		if design.Themes[name].Dark {
-			appearance = "dark"
+	colors := s.Palettes[name]
+	if colors == nil {
+		if pal := design.Themes[name]; pal != nil {
+			colors = pal.Colors()
 		}
-		colors := s.Palettes[name]
-		fmt.Fprintf(&b, "- %s, %s, %s, %s, %s\n", name, appearance, colors["background"], colors["text"], colors["accent"])
 	}
+	if s.Config != nil {
+		fmt.Fprintf(&b, "N=%d\n", len(s.Config.Themes))
+		for i, t := range s.Config.Themes {
+			fmt.Fprintf(&b, "themes[%d]=%s base=%s\n", i, t.ID, t.Base)
+			if t.ID == name {
+				colors = design.Derive(design.Themes[t.Base], t.Colors).Colors()
+			}
+		}
+	}
+	for _, key := range config.ThemeColors {
+		fmt.Fprintf(&b, "- %s: %s\n", key, colors[key])
+	}
+	b.WriteString("Built-in bases: " + strings.Join(design.ThemeNames, ", ") + "\n")
 	return b.String()
 }

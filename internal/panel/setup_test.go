@@ -5,7 +5,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -21,6 +20,7 @@ type setupHarness struct {
 
 func newSetupHarness(t *testing.T, client llm.Client, configJSON string) *setupHarness {
 	sh := &setupHarness{harness: newHarnessWith(t, client, configJSON)}
+	sh.p.deps.Permissions = samplePermissions
 	sh.p.deps.AgentPrompt = func() string {
 		return config.AgentPrompt(config.PromptInput{
 			Exe:    "/Applications/Kami.app/Contents/MacOS/Kami",
@@ -31,7 +31,7 @@ func newSetupHarness(t *testing.T, client llm.Client, configJSON string) *setupH
 	return sh
 }
 
-// show greets as the panel does when it shows, and lets the reply stream.
+// show opens the same page as the app.
 func (sh *setupHarness) show() {
 	sh.p.greet()
 	sh.drain()
@@ -48,124 +48,6 @@ func (sh *setupHarness) arrive(configJSON string) {
 }
 
 const firstModel = `{"version":1,"model":{"endpoint":"https://api.deepseek.com/chat/completions","format":"chat-completions","model":"deepseek-chat","apiKey":"k"}}`
-
-func TestFirstRunIsAConversation(t *testing.T) {
-	sh := newSetupHarness(t, script{pieces: []string{"Bonjour"}}, `{"version":1}`)
-	sh.tt.SetDark(true)
-	sh.show()
-	prompt := sh.p.agentPrompt()
-	if !sh.p.greeting() || !strings.Contains(sh.p.sess.Last().Reply, strings.TrimSpace(prompt)) {
-		t.Fatalf("the panel did not answer with the prompt; greeting %v", sh.p.greeting())
-	}
-	sh.snapshot("first-run")
-	if !sh.tt.HasText("按 ⏎ 复制配置提示词") || sh.tt.HasText("执行") {
-		t.Fatalf("texts %q: want the reply, without the run button", sh.tt.Texts())
-	}
-	if _, ok := sh.tt.Find("追问"); ok {
-		t.Error("the app's own reply offers a follow-up")
-	}
-
-	sh.tt.Click("原文")
-	sh.tt.Type("Hello world")
-	sh.tt.Key(0, ui.KeyEnter)
-	sh.tt.Frame()
-	if sh.clip != prompt || sh.p.source != "Hello world" || !sh.p.greeting() {
-		t.Fatalf("Enter copied %d bytes, source %q: want the prompt copied and the source kept", len(sh.clip), sh.p.source)
-	}
-	if _, ok := sh.tt.Find("已复制"); !ok {
-		t.Error("the copy did not show")
-	}
-
-	// Another mode keeps the reply: it belongs to none.
-	sh.tt.Key(0, ui.KeyTab)
-	if !sh.p.greeting() {
-		t.Error("switching modes dropped the reply")
-	}
-	sh.tt.Key(ui.Shift, ui.KeyTab)
-
-	sh.arrive(firstModel)
-	if !strings.Contains(sh.p.sess.Last().Reply, "正在使用 deepseek-chat") || !sh.tt.HasText("执行") {
-		t.Fatalf("texts %q: want the panel to say the model is connected", sh.tt.Texts())
-	}
-	if reply := sh.p.sess.Last().Reply; !strings.Contains(reply, "用「翻译」处理上面的文字") || !strings.Contains(reply, "| `⌥Space` | 打开面板 |") {
-		t.Errorf("connected reply %q: want what to try and how to call Kami up", reply)
-	}
-	sh.snapshot("first-run-connected")
-
-	sh.tt.Click("原文")
-	sh.tt.Key(0, ui.KeyEnter)
-	sh.drain()
-	if sh.p.greeting() || sh.p.sess.Last().Reply != "Bonjour" {
-		t.Errorf("Enter after connecting: reply %q, want the model's", sh.p.sess.Last().Reply)
-	}
-}
-
-func TestFirstRunPromptFolds(t *testing.T) {
-	sh := newSetupHarness(t, script{}, `{"version":1}`)
-	sh.tt.Frame()
-	sh.show()
-	sh.tt.Advance(2 * time.Second)
-	prompt := sh.p.agentPrompt()
-	if err := sh.tt.Click("展开"); err != nil {
-		t.Fatalf("%v; texts %q", err, sh.tt.Texts())
-	}
-	sh.snapshot("first-run-expanded")
-	if !sh.tt.HasText("收起") {
-		t.Errorf("texts %q: want the toggle to fold it again", sh.tt.Texts())
-	}
-	if err := sh.tt.Click("复制"); err != nil {
-		t.Fatal(err)
-	}
-	if got := sh.tt.Clipboard(); got != strings.TrimRight(prompt, "\n")+"\n" {
-		t.Errorf("the block copied %d bytes, want the whole prompt", len(got))
-	}
-}
-
-func TestFirstRunCopyButton(t *testing.T) {
-	sh := newSetupHarness(t, script{}, `{"version":1}`)
-	sh.tt.Frame()
-	sh.show()
-	if err := sh.tt.Click("复制配置提示词 ⌘C"); err != nil {
-		t.Fatalf("%v; texts %q", err, sh.tt.Texts())
-	}
-	if sh.clip != sh.p.agentPrompt() {
-		t.Errorf("the copy button copied %q, want the prompt alone", sh.clip)
-	}
-}
-
-func TestFirstRunBrokenConfig(t *testing.T) {
-	sh := newSetupHarness(t, script{}, `{"version":1,"model":{"endpoint":"api.example.com","format":"chat","model":""}}`)
-	sh.tt.SetDark(true)
-	sh.show()
-	reply := sh.p.sess.Last().Reply
-	for _, want := range []string{"**config.json 有错误**", "- `model.endpoint`：必须是完整的 http(s) 地址", "运行 `Kami check`，按结果走"} {
-		if !strings.Contains(reply, want) {
-			t.Errorf("reply lacks %q:\n%s", want, reply)
-		}
-	}
-	sh.snapshot("first-run-broken")
-}
-
-func TestFirstRunImportsWait(t *testing.T) {
-	sh := newSetupHarness(t, script{}, `{"version":1}`)
-	sh.tt.Frame()
-	sh.p.importCaptured("Text in a screenshot")
-	sh.drain()
-	if sh.p.source != "Text in a screenshot" || !sh.p.greeting() || sh.clip != "" {
-		t.Errorf("captured text with no model: source %q, greeting %v, copied %q; want it waiting in the source", sh.p.source, sh.p.greeting(), sh.clip)
-	}
-}
-
-func TestFirstRunNewSessionGreetsAgain(t *testing.T) {
-	sh := newSetupHarness(t, script{}, `{"version":1}`)
-	sh.tt.Frame()
-	sh.show()
-	sh.p.reset()
-	sh.drain()
-	if !sh.p.greeting() {
-		t.Error("⌘N with no model left the panel without the prompt")
-	}
-}
 
 func TestRejectedRequestCopiesFixPrompt(t *testing.T) {
 	rejected := &llm.Error{Kind: llm.KindConfig, Status: 401, Detail: `{"error":{"message":"Incorrect API key provided: ••••"}}`}
@@ -190,176 +72,271 @@ func TestRejectedRequestCopiesFixPrompt(t *testing.T) {
 	sh.snapshot("failure-config")
 }
 
-// permissionHarness is a connected panel whose permissions are fakes the
-// test grants, and whose permission step is recorded as the app keeps it.
-type permissionHarness struct {
-	*setupHarness
-	granted    map[string]bool
-	requested  []string
-	relaunched int
-	pending    bool
+func TestFirstRunForm(t *testing.T) {
+	sh := newSetupHarness(t, script{[]string{"你好"}}, `{"version":1}`)
+	sh.p.source = "hello world"
+	sh.show()
+	if !sh.tt.HasText("接入模型") || sh.clip != "" {
+		t.Fatal(sh.tt.Texts())
+	}
+	sh.snapshot("first-run")
+	if err := sh.tt.Click("API Key"); err != nil {
+		t.Fatal(err)
+	}
+	sh.p.setup.draft.APIKey = "local-test"
+	sh.tt.Frame()
+	if err := sh.tt.Click("测试并使用"); err != nil {
+		t.Fatal(err)
+	}
+	sh.drain()
+	sh.drain()
+	if sh.p.setup.tab != successTab || sh.p.connection.Reply != "你好" || sh.p.source != "hello world" {
+		t.Fatal(sh.tt.Texts())
+	}
+	sh.snapshot("first-run-connected")
+	sh.tt.Key(0, ui.KeyEscape)
+	sh.tt.Frame()
+	if sh.p.setup != nil || sh.p.sess != nil || sh.p.cfg.Model == nil {
+		t.Fatal("settings lost the editor or sent source without consent")
+	}
+	sh.tt.Key(ui.Cmd, ui.KeyComma)
+	sh.tt.Frame()
+	if sh.p.setup == nil || sh.p.setup.draft.APIKey != "" {
+		t.Fatal("missing reentry or disclosed saved key")
+	}
+	sh.tt.Click("自定义 OpenAI 兼容服务")
+	sh.tt.Frame()
+	sh.p.setup.draft.Endpoint = "https://example.com/v1"
+	sh.tt.Frame()
+	sh.snapshot("model-custom")
+	if sh.p.setup.candidate(sh.p.cfg.Model).APIKey != "" {
+		t.Fatal("credential reused on changed host")
+	}
+}
+func TestSetupTabs(t *testing.T) {
+	sh := newSetupHarness(t, script{}, `{"version":1}`)
+	sh.show()
+	sh.p.setup.path = "/Users/me/Library/Application Support/Kami/config.json"
+	sh.tt.Click("交给 Agent")
+	sh.tt.Frame()
+	sh.tt.Click("查看全文")
+	sh.tt.Frame()
+	sh.snapshot("first-run-expanded")
+	sh.tt.Key(0, ui.KeyEnter)
+	sh.tt.Frame()
+	if sh.clip != sh.p.agentPrompt() {
+		t.Fatal(sh.tt.Texts())
+	}
+	sh.tt.Click("先看示例")
+	sh.tt.Frame()
+	if sh.p.connection.Known {
+		t.Fatal("sample went online")
+	}
+	sh.snapshot("first-run-ready")
+	sh.p.closeSetup()
+	sh.p.source = "/operator change"
+	sh.clip = ""
+	sh.p.run()
+	if sh.clip != "" || sh.p.setup == nil {
+		t.Fatal("unconfigured command was silently copied")
+	}
+	sh.p.closeSetup()
+	sh.p.importCaptured("ocr")
+	if sh.p.sess != nil || sh.p.source != "ocr" {
+		t.Fatal("unconfigured OCR started a session")
+	}
+}
+func TestSetupRealStatusOnly(t *testing.T) {
+	sh := newSetupHarness(t, script{}, `{"version":1,`)
+	sh.show()
+	sh.snapshot("first-run-broken")
+	sh.arrive(firstModel)
+	if sh.tt.HasText("已连接") || sh.p.connection.Known {
+		t.Fatal("untested model")
+	}
+	sh.p.SetConnection(Connection{Model: sh.p.cfg.Model, Known: true, Err: &llm.Error{Kind: llm.KindConfig, Status: 401}})
+	sh.tt.Frame()
+	if sh.p.setup.tab == successTab {
+		t.Fatal("401 was accepted")
+	}
+	sh.p.SetConnection(Connection{Model: sh.p.cfg.Model, Known: true, Reply: "你好"})
+	sh.tt.Frame()
+	if sh.p.setup.tab != successTab {
+		t.Fatal(sh.tt.Texts())
+	}
+}
+func TestPermissionChoice(t *testing.T) {
+	sh := newSetupHarness(t, script{}, testConfig)
+	asked := ""
+	sh.p.deps.Asked = func(id string) bool { return id == asked }
+	sh.p.deps.RequestPermission = func(id string) { asked = id }
+	sh.p.OpenPermissions()
+	sh.tt.Frame()
+	if err := sh.tt.Click("授权屏幕录制"); err != nil {
+		t.Fatal(err)
+	}
+	sh.tt.Frame()
+	if asked != operator.PermScreenRecording || !sh.tt.HasText("重新启动") {
+		t.Fatal(sh.tt.Texts())
+	}
+	sh.snapshot("first-run-permissions")
+	sh.tt.Click("完成")
+	sh.tt.Frame()
+	if sh.p.setup != nil || sh.p.heldOpen {
+		t.Fatal("permission screen should be optional")
+	}
 }
 
-func newPermissionHarness(t *testing.T) *permissionHarness {
-	ph := &permissionHarness{setupHarness: newSetupHarness(t, script{}, `{"version":1}`), granted: map[string]bool{}}
-	ph.p.deps.Permissions = func() []operator.Permission {
-		var ps []operator.Permission
-		for _, id := range []string{operator.PermAccessibility, operator.PermInputMonitoring, operator.PermScreenRecording} {
-			// Granted Input Monitoring and Screen Recording wait for a
-			// restart, as they do in a run that started without them.
-			ps = append(ps, operator.Permission{ID: id, Name: operator.PermissionName(id), Granted: ph.granted[id],
-				Restart: ph.granted[id] && id != operator.PermAccessibility})
+func samplePermissions() []operator.Permission {
+	return []operator.Permission{
+		{ID: operator.PermAccessibility, Name: "辅助功能", Purpose: "带入选中的文字"},
+		{ID: operator.PermInputMonitoring, Name: "输入监控", Purpose: "识别双击快捷键"},
+		{ID: operator.PermScreenRecording, Name: "屏幕录制", Purpose: "截图识别"},
+	}
+}
+
+func TestSetupDiscovery(t *testing.T) {
+	sh := newSetupHarness(t, script{[]string{"hello"}}, `{"version":1}`)
+	sh.show()
+	calls := 0
+	sh.p.deps.Discover = func(_ context.Context, gateway bool) ([]llm.Choice, error) {
+		calls++
+		if gateway {
+			return []llm.Choice{{ID: "assistant", Source: "magpie", Endpoint: "http://127.0.0.1:3425/v1/chat/completions"}}, nil
 		}
-		return ps
+		return []llm.Choice{
+			{ID: "local-small", Source: "Ollama", Endpoint: "http://127.0.0.1:11434/v1/chat/completions"},
+			{ID: "local-large", Source: "LM Studio", Endpoint: "http://127.0.0.1:1234/v1/chat/completions"},
+		}, nil
 	}
-	ph.p.deps.RequestPermission = func(id string) { ph.requested = append(ph.requested, id) }
-	ph.p.deps.Relaunch = func() { ph.relaunched++ }
-	ph.p.deps.OnSetup = func(pending bool) { ph.pending = pending }
-	ph.tt.Frame()
-	ph.show()
-	return ph
-}
-
-func (ph *permissionHarness) enter() {
-	ph.tt.Click("原文")
-	ph.tt.Key(0, ui.KeyEnter)
-	ph.tt.Frame()
-}
-
-func TestFirstRunHoldsThePanel(t *testing.T) {
-	ph := newPermissionHarness(t)
-	if !ph.p.heldOpen || ph.p.pinned {
-		t.Fatalf("held %v, pinned %v: want the panel to stay up, below System Settings and prompts", ph.p.heldOpen, ph.p.pinned)
+	if err := sh.tt.Click("本机模型"); err != nil {
+		t.Fatal(err)
 	}
-	ph.arrive(firstModel)
-	if !ph.p.heldOpen || !ph.pending {
-		t.Fatalf("held %v, step pending %v: want the panel held for the permission step", ph.p.heldOpen, ph.pending)
+	sh.drain()
+	if calls != 1 || len(sh.p.setup.choices) != 2 {
+		t.Fatal(sh.tt.Texts())
 	}
-	// Using Kami ends the step, and lets the panel go; what is left is
-	// asked for on use.
-	ph.tt.Click("原文")
-	ph.tt.Type("Hello")
-	if !strings.Contains(ph.p.sess.Last().Reply, "按 ⏎，用「翻译」处理上面的文字。") {
-		t.Errorf("with text to process, reply:\n%s", ph.p.sess.Last().Reply)
+	sh.snapshot("model-local")
+	if err := sh.tt.Click("LM Studio   ·   local-large"); err != nil {
+		t.Fatal(err)
 	}
-	ph.enter()
-	if ph.pending || ph.p.heldOpen || len(ph.requested) > 0 {
-		t.Errorf("pending %v, held %v after the user went on: want the step over", ph.pending, ph.p.heldOpen)
+	if sh.p.setup.draft.Model != "local-large" || sh.p.setup.draft.Auth != config.AuthNone {
+		t.Fatal("wrong selection")
+	}
+	sh.tt.Frame()
+	sh.tt.Click("已有订阅")
+	sh.tt.Frame()
+	if calls != 1 {
+		t.Fatal("gateway probed before consent")
+	}
+	sh.snapshot("model-subscription")
+	sh.tt.Click("检查本机网关")
+	sh.drain()
+	sh.tt.Click("测试并使用")
+	sh.drain()
+	sh.drain()
+	if calls != 2 || sh.p.cfg.Model == nil || sh.p.cfg.Model.Model != "assistant" || sh.p.cfg.Model.Auth != config.AuthNone || sh.p.setup.tab != successTab {
+		t.Fatal(sh.tt.Texts())
 	}
 }
 
-// The panel floats but while held for the permission step; unpinning must
-// not leave it at the normal level, where the window of the app the user
-// just switched to covers it as it shows.
-func TestPanelLevel(t *testing.T) {
-	ph := newPermissionHarness(t)
-	if ph.p.onTop() {
-		t.Error("held for the permission step, the panel floats over System Settings")
+func TestSetupFailureAndCancel(t *testing.T) {
+	sh := newSetupHarness(t, clientFunc(func(ctx context.Context, req llm.Request, emit func(string)) error {
+		return &llm.Error{Kind: llm.KindConfig, Status: 401, Detail: "private-marker"}
+	}), `{"version":1}`)
+	sh.show()
+	var delayed func()
+	sh.p.background = func(f func()) { delayed = f }
+	sh.p.setup.draft.APIKey = "private-marker"
+	sh.tt.Click("测试并使用")
+	sh.tt.Frame()
+	sh.snapshot("model-loading")
+	if !sh.tt.HasText("取消") || delayed == nil {
+		t.Fatal(sh.tt.Texts())
 	}
-	ph.p.togglePin()
-	if !ph.p.onTop() {
-		t.Error("pinned while held, the panel does not float")
+	sh.tt.Click("取消")
+	delayed()
+	sh.drain()
+	if sh.p.setup.problem != "" || sh.p.connection.Known {
+		t.Fatal("late response from cancelled test")
 	}
-	ph.p.togglePin()
-	if ph.p.onTop() {
-		t.Error("unpinned while held, the panel still floats")
+	sh.tt.Click("测试并使用")
+	delayed()
+	sh.drain()
+	if sh.p.cfg.Model != nil || !strings.Contains(sh.p.setup.problem, "401") || strings.Contains(sh.p.setup.problem, "private-marker") {
+		t.Fatal("rejected model saved or diagnostic exposed")
 	}
-	ph.p.endSetup()
-	if !ph.p.onTop() {
-		t.Error("after the permission step, the panel does not float")
+	sh.snapshot("model-error")
+}
+
+func TestSetupHiddenQuery(t *testing.T) {
+	sh := newSetupHarness(t, script{}, `{"version":1,"model":{"endpoint":"https://example.test/api?token=private-marker","model":"small","format":"chat-completions","apiKey":"mock"}}`)
+	sh.p.OpenModel()
+	sh.tt.Frame()
+	s := sh.p.setup
+	if strings.Contains(s.draft.Endpoint, "private-marker") || s.candidate(sh.p.cfg.Model).Endpoint != sh.p.cfg.Model.Endpoint {
+		t.Fatal("query exposed or dropped")
 	}
-	ph.p.togglePin()
-	ph.p.togglePin()
-	if !ph.p.onTop() {
-		t.Error("pinned and unpinned, the panel dropped to the normal level")
+	s.draft.Endpoint = "https://new.test/v1"
+	if m := s.candidate(sh.p.cfg.Model); m.APIKey != "" || strings.Contains(m.Endpoint, "private-marker") {
+		t.Fatal("secret migrated")
 	}
 }
 
-func TestConnectedAsksForPermissionsOneAtATime(t *testing.T) {
-	ph := newPermissionHarness(t)
-	ph.arrive(firstModel)
-	reply := ph.p.sess.Last().Reply
-	for _, want := range []string{
-		"接下来授予以下权限，以使用完整功能：\n\n- [ ] 辅助功能　双击 ⌥ 带入选中的文字\n- [ ] 输入监控　识别双击 ⌥\n- [ ] 屏幕录制　⌥S 截图识别\n",
-		"点「授权」或按 ⏎，在打开的系统设置里打开 Kami 的「辅助功能」开关。",
-	} {
-		if !strings.Contains(reply, want) {
-			t.Fatalf("connected reply lacks %q:\n%s", want, reply)
+func TestSetupNarrow(t *testing.T) {
+	sh := newSetupHarness(t, script{}, `{"version":1,"fontSize":22}`)
+	sh.tt.SetSize(420, 440)
+	sh.p.place.maxHeight = 440
+	sh.show()
+	sh.snapshot("model-narrow")
+	sh.tt.Key(0, ui.KeyEscape)
+	sh.tt.Frame()
+	if sh.p.setup != nil {
+		t.Fatal("cannot close a small window")
+	}
+}
+
+func TestSetupDarkSnapshots(t *testing.T) {
+	sh := newSetupHarness(t, script{[]string{"你好"}}, `{"version":1,"theme":"flexoki-night"}`)
+	sh.tt.SetDark(true)
+	sh.show()
+	sh.snapshot("first-run-dark")
+	sh.tt.Click("自定义 OpenAI 兼容服务")
+	sh.tt.Frame()
+	sh.p.setup.draft.Endpoint = "https://example.com/v1"
+	sh.tt.Frame()
+	sh.snapshot("model-custom-dark")
+
+	sh.p.deps.Permissions = func() []operator.Permission {
+		return []operator.Permission{
+			{ID: operator.PermAccessibility, Name: "辅助功能", Purpose: "带入选中的文字", Granted: true},
+			{ID: operator.PermInputMonitoring, Name: "输入监控", Purpose: "识别双击快捷键"},
+			{ID: operator.PermScreenRecording, Name: "屏幕录制", Purpose: "截图识别"},
 		}
 	}
-	if !ph.tt.HasText("授权") || ph.tt.HasText("执行") {
-		t.Errorf("texts %q: want the run button to say what Enter does", ph.tt.Texts())
-	}
-	ph.snapshot("first-run-permissions")
+	sh.p.deps.Asked = func(id string) bool { return id == operator.PermScreenRecording }
+	sh.p.OpenPermissions()
+	sh.tt.Frame()
+	sh.snapshot("first-run-permissions-dark")
 
-	ph.enter()
-	if strings.Join(ph.requested, ",") != operator.PermAccessibility {
-		t.Fatalf("requested %q: want Accessibility first, which needs no restart", ph.requested)
-	}
-	if !ph.tt.HasText("授权") {
-		t.Errorf("texts %q: asking once is enough, the button stays", ph.tt.Texts())
-	}
+	sh2 := newSetupHarness(t, script{[]string{"你好"}}, `{"version":1,"theme":"tokyo-night"}`)
+	sh2.tt.SetDark(true)
+	sh2.show()
+	sh2.p.setup.draft.APIKey = "local-test"
+	sh2.tt.Frame()
+	sh2.tt.Click("测试并使用")
+	sh2.drain()
+	sh2.drain()
+	sh2.snapshot("first-run-connected-dark")
 
-	// Grants made in System Settings show as the panel polls.
-	ph.granted[operator.PermAccessibility] = true
-	ph.tt.Frame()
-	if reply := ph.p.sess.Last().Reply; !strings.Contains(reply, "- [x] 辅助功能") || !strings.Contains(reply, "打开 Kami 的「输入监控」开关") {
-		t.Fatalf("after a grant, reply:\n%s", reply)
-	}
-	ph.enter()
-	ph.granted[operator.PermInputMonitoring] = true
-	ph.enter()
-	ph.granted[operator.PermScreenRecording] = true
-	ph.tt.Frame()
-	if want := []string{operator.PermAccessibility, operator.PermInputMonitoring, operator.PermScreenRecording}; strings.Join(ph.requested, ",") != strings.Join(want, ",") {
-		t.Fatalf("requested %q, want %q", ph.requested, want)
-	}
-	if reply := ph.p.sess.Last().Reply; !strings.Contains(reply, "点「重新启动」或按 ⏎，让「输入监控」和「屏幕录制」生效。") || !ph.pending {
-		t.Fatalf("all granted, pending %v, reply:\n%s", ph.pending, reply)
-	}
-	ph.enter()
-	if ph.relaunched != 1 || !ph.pending {
-		t.Errorf("relaunched %d times, pending %v: want one restart, the step resuming after it", ph.relaunched, ph.pending)
-	}
-}
-
-// A grant often restarts Kami before the step is through; the next launch
-// picks it up where it was.
-func TestPermissionStepResumesAfterRestart(t *testing.T) {
-	ph := newPermissionHarness(t)
-	ph.arrive(firstModel)
-	ph.granted[operator.PermAccessibility] = true
-	ph.granted[operator.PermInputMonitoring] = true
-
-	next := newPermissionHarness(t)
-	next.granted = ph.granted
-	next.arrive(firstModel) // the model of the last run, already there
-	next.p.reset()
-	next.drain()
-	if !next.p.ResumeSetup() {
-		t.Fatal("there was no step to resume")
-	}
-	next.drain()
-	reply := next.p.sess.Last().Reply
-	if !next.p.welcoming() || !next.p.heldOpen || !strings.Contains(reply, "- [x] 输入监控") || !strings.Contains(reply, "- [ ] 屏幕录制") {
-		t.Fatalf("welcoming %v, held %v, reply:\n%s", next.p.welcoming(), next.p.heldOpen, reply)
-	}
-
-	// With every permission in effect there is nothing to resume.
-	done := newPermissionHarness(t)
-	done.arrive(firstModel)
-	done.p.deps.Permissions = func() []operator.Permission {
-		return []operator.Permission{{ID: operator.PermAccessibility, Granted: true}, {ID: operator.PermInputMonitoring, Granted: true}, {ID: operator.PermScreenRecording, Granted: true}}
-	}
-	if !done.p.ResumeSetup() || done.pending || done.p.heldOpen {
-		t.Fatal("a step with nothing left did not end")
-	}
-	done.drain()
-	reply = done.p.sess.Last().Reply
-	for _, want := range []string{"**Kami 已准备就绪**，正在使用 deepseek-chat（api.deepseek.com）。常用操作：", "| `⌥Space` | 打开面板 |", "| 双击 `⌥` | 带入选中的文字，立即翻译 |", "| `⌥S` | 截图识别文字，立即翻译 |", "| `Tab` | 切换模式：翻译、润色、问答、笔记 |", "输入或粘贴一段文字，按 ⏎ 试一次。"} {
-		if !strings.Contains(reply, want) {
-			t.Errorf("ready reply lacks %q:\n%s", want, reply)
-		}
-	}
-	done.snapshot("first-run-ready")
+	sh3 := newSetupHarness(t, clientFunc(func(context.Context, llm.Request, func(string)) error {
+		return &llm.Error{Kind: llm.KindConfig, Status: 401, Detail: "bad key"}
+	}), `{"version":1,"theme":"flexoki-night","model":{"endpoint":"https://example.com/v1","format":"chat-completions","model":"m","apiKey":"`+testAPIKey+`"}}`)
+	sh3.tt.SetDark(true)
+	sh3.tt.Frame()
+	sh3.tt.Click("原文")
+	sh3.tt.Type("Hello")
+	sh3.tt.Key(0, ui.KeyEnter)
+	sh3.drain()
+	sh3.snapshot("failure-config-dark")
 }

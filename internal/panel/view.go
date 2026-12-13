@@ -8,12 +8,10 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/egoist/mygo/ui/markdown/parser"
-	"github.com/egoist/mygo/ui/shader"
 
 	"github.com/Umupa/Kami/internal/config"
 	"github.com/Umupa/Kami/internal/design"
@@ -24,6 +22,8 @@ import (
 )
 
 func (p *Panel) view(c *ui.Context) {
+	p.readStream()
+	p.sourceText.prepare(&p.source)
 	theme, size, blur := "", float32(0), true
 	if p.cfg != nil {
 		theme, size, blur = p.cfg.Theme, p.cfg.FontSize, p.cfg.Background != "solid"
@@ -34,21 +34,9 @@ func (p *Panel) view(c *ui.Context) {
 		pal = p.paletteFor(preview, dark)
 	}
 	p.pal, p.sz = pal, design.SizesFor(size)
-	if p.welcoming() {
-		// Grants happen in System Settings; the reply follows them.
-		p.refreshWelcome()
-		c.After(time.Second)
-	}
 	c.SetTheme(design.UITheme(*c.Theme(), pal, p.sz.Body))
 	if key := (mdKey{pal, p.sz.Body}); p.mdFor != key {
 		p.md.Theme, p.mdFor = design.Markdown(pal, p.sz.Body), key
-	}
-	// The prompt in the app's own reply is handed on, not read: folded, and
-	// wrapped rather than scrolled across when shown whole.
-	p.md.WrapCode = p.greeting()
-	p.md.CodeBlock = nil
-	if p.greeting() {
-		p.md.CodeBlock = design.FoldCode(p.md.Theme, design.FoldLines)
 	}
 	c.Root().Background(ui.Transparent)
 	c.OnShortcut(ui.Cmd, ui.KeyEqual, func() { p.stepFontSize(1) })
@@ -60,6 +48,13 @@ func (p *Panel) view(c *ui.Context) {
 	if blur && c.Vibrancy() {
 		// The desktop shows blurred through the panel's tint.
 		background = background.Alpha(0.78)
+	}
+	if p.setup != nil && !p.updating {
+		p.setupView(c, pal, background)
+		return
+	}
+	if !p.updating {
+		c.OnShortcut(ui.Cmd, ui.KeyComma, p.OpenModel)
 	}
 	if p.noteMode() {
 		c.OnShortcut(ui.Cmd, ui.KeyN, p.newNote)
@@ -149,6 +144,9 @@ func (p *Panel) view(c *ui.Context) {
 			// row, so the run button and the pin keep their place as a
 			// result comes; the splitter alone parts the source and it.
 			p.sourceView(c, pal)
+			if p.shortcutWarning != "" {
+				ui.Text(c, p.shortcutWarning).TextColor(pal.DangerText()).FontSize(p.sz.Caption).Padding(4, design.SpaceX)
+			}
 			p.menuView(c, pal)
 			if p.sess == nil {
 				p.filler(c)
@@ -157,6 +155,9 @@ func (p *Panel) view(c *ui.Context) {
 			if p.sess != nil {
 				p.resultView(c, pal)
 				p.filler(c)
+				if p.stale() {
+					p.staleBanner(c, pal)
+				}
 			}
 			if p.notice != "" {
 				if p.sess != nil {
@@ -293,19 +294,27 @@ func (p *Panel) fixedLayout() bool {
 
 func (p *Panel) sourceView(c *ui.Context, pal *design.Palette) {
 	// Only the result shrinks when the panel reaches its height limit.
-	in := ui.TextAreaBase(c.Key("source"), &p.source).Bind(&p.sourceIn).Shrink(0).
+	in := ui.TextAreaBufferBase(c.Key("source"), p.sourceText.buf).Bind(&p.sourceIn).Shrink(0).
 		Placeholder("输入或粘贴，/ 查看命令").Label("原文").
 		FontSize(p.sz.Source).LineHeight(design.LineHeightSource).TextColor(pal.Bright).
 		PaddingX(design.SpaceX).PaddingY(design.SpaceSourceY).
 		TextRanges(p.commandRanges(c, pal)...).
+		OnPaste(func(text string) bool { return p.sourceText.paste(&p.source, text) }).
 		OnTextKey(func(k ui.TextKey) bool {
-			p.source = k.Text()
+			p.sourceText.prepare(&p.source)
+			if k.Mods == ui.Cmd && k.Key == ui.KeyZ && p.sourceText.undoPaste(&p.source) {
+				return true
+			}
 			if p.menuKey(k, p.pal) {
 				return true
 			}
 			switch {
 			case k.Key == ui.KeyEnter && k.Mods == 0:
-				p.run()
+				if p.sess != nil && p.sess.Last().Status == session.Failed && !p.stale() {
+					p.retry()
+				} else {
+					p.run()
+				}
 				return true
 			case k.Key == ui.KeyEnter && k.Mods == ui.Cmd:
 				p.copyAndHide()
@@ -333,18 +342,33 @@ func (p *Panel) sourceView(c *ui.Context, pal *design.Palette) {
 	p.sourceBox = in.Bounds()
 	in.Draw(func(_ *ui.Painter, r ui.Rect) { p.sourceH = r.H })
 	if p.caretToEnd {
-		n := utf8.RuneCountInString(p.source)
+		n := p.sourceText.buf.Len()
 		in.SetTextSelection(n, n)
 		p.caretToEnd = false
 	}
 	start, end := in.TextSelection()
 	p.sourceSelected = start != end
+	p.sourceText.anchor, p.sourceText.head = start, end
+	if p.sourceText.paged() {
+		e := &p.sourceText
+		ui.Row(c).Gap(8).Padding(5, design.SpaceX).Background(pal.Card()).BorderWidth(1, 0, 0, 0).BorderColor(pal.BorderSoft()).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, fmt.Sprintf("分段编辑 · %d/%d · 执行全文", e.page+1, len(e.bounds)-1)).FontSize(p.sz.Caption).TextColor(pal.Muted)
+			ui.Spacer(c)
+			if e.page > 0 {
+				setupButton(c, pal, "上一段", p.sz.Caption, quiet, func() { e.move(-1); p.sourceIn.Focus() })
+			}
+			if e.page+2 < len(e.bounds) {
+				setupButton(c, pal, "下一段", p.sz.Caption, quiet, func() { e.move(1); p.sourceIn.Focus() })
+			}
+			setupButton(c, pal, "复制全文", p.sz.Caption, outline, func() { p.writeClipboard(p.source) })
+		})
+	}
 }
 
 // switchInput moves the keyboard between the source and the follow-up
 // (Cmd-J), into the source after its text.
 func (p *Panel) switchInput(c *ui.Context) {
-	if p.sess != nil && !p.greeting() && !p.followIn.Focused(c) {
+	if p.sess != nil && !p.followIn.Focused(c) {
 		p.followIn.Focus()
 		return
 	}
@@ -356,6 +380,17 @@ func (p *Panel) switchInput(c *ui.Context) {
 // the foreign language from text mostly in Chinese, into my language from
 // anything else. It only labels the mode; the model decides.
 func (p *Panel) translateTarget() string {
+	if p.cfg == nil {
+		return ""
+	}
+	if p.targetSource != p.source || p.targetMine != p.cfg.MyLanguage || p.targetForeign != p.cfg.ForeignLanguage {
+		p.targetSource, p.targetMine, p.targetForeign = p.source, p.cfg.MyLanguage, p.cfg.ForeignLanguage
+		p.targetValue = p.detectTarget()
+	}
+	return p.targetValue
+}
+
+func (p *Panel) detectTarget() string {
 	if p.cfg == nil || strings.TrimSpace(p.source) == "" {
 		return ""
 	}
@@ -379,10 +414,29 @@ func (p *Panel) translateTarget() string {
 // stale reports a result that no longer matches the source or the mode: it
 // stays until the user runs again, never refreshed on its own (F5.7).
 func (p *Panel) stale() bool {
-	if p.sess == nil || p.sess.Busy() || p.sess.Operator || p.greeting() || len(p.modes) == 0 || p.noteMode() {
+	if p.sess == nil || p.sess.Busy() || p.sess.Operator || len(p.modes) == 0 || p.noteMode() {
 		return false
 	}
 	return p.sess.Turns[0].Ask != p.source || p.sess.Mode.ID != p.modes[p.modeIdx].ID
+}
+
+// staleBanner marks a retained result whose source or mode has changed.
+func (p *Panel) staleBanner(c *ui.Context, pal *design.Palette) {
+	bar := ui.Row(c.Key("stale-banner")).FillWidth().Shrink(0).
+		Background(pal.WarningFill()).BorderWidth(1, 0, 0, 0).BorderColor(pal.Warning().Alpha(0.28)).
+		Padding(6, design.SpaceX).Gap(8).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+	bar.Children(func() {
+		statusDot(c, pal.Warning())
+		ui.Text(c, "原文已修改 · 以上为上次结果").FontSize(p.sz.Caption).FontWeight(600).TextColor(pal.Text)
+		ui.Spacer(c)
+		ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+			setupKeycap(c, pal, "⏎", p.sz.Caption)
+			ui.Text(c, "更新").FontSize(p.sz.Caption).TextColor(pal.Muted)
+		})
+	})
+	if bar.Clicked() {
+		p.run()
+	}
 }
 
 // sourceLines is how many lines the source grows to before it scrolls: 30%
@@ -410,10 +464,13 @@ func (p *Panel) cycleMode(step int) {
 // followShown reports whether the follow-up row shows: after a result of
 // a model, in a mode or in an operator session.
 func (p *Panel) followShown() bool {
+	if p.sess == nil || p.unconfigured() || len(p.sess.Turns) == 1 && p.sess.Last().Status == session.Failed && strings.TrimSpace(p.sess.Last().Reply) == "" {
+		return false
+	}
 	if p.operatorSession() {
 		return true
 	}
-	return !p.operatorActive() && p.sess != nil && !p.greeting()
+	return !p.operatorActive() && p.sess != nil
 }
 
 // controlBar is the panel's last row in every state: the modes on the
@@ -435,7 +492,7 @@ func (p *Panel) controlBar(c *ui.Context, pal *design.Palette) {
 			p.operatorPill(c, pal)
 			ui.Spacer(c)
 			p.runButton(c, pal)
-		case p.sess == nil || p.greeting():
+		case p.sess == nil:
 			p.modeTabs(c, pal)
 			ui.Spacer(c)
 			p.barSlot(c, func() {
@@ -493,20 +550,23 @@ func (p *Panel) modeTabs(c *ui.Context, pal *design.Palette) {
 
 // tab is one mode's chip, reporting a click.
 func (p *Panel) tab(c *ui.Context, pal *design.Palette, key, name string, on bool) bool {
-	chip := ui.Box(c.Key(key)).PaddingX(8).PaddingY(4).Radius(design.RadiusChip)
+	chip := ui.Box(c.Key(key)).PaddingX(8).PaddingY(4).Radius(design.RadiusChip).Cursor(ui.CursorPointer)
 	chip.Children(func() {
 		t := ui.Text(c, name).FontSize(p.sz.Label)
 		switch {
 		case on:
-			t.TextColor(pal.Accent)
+			t.TextColor(pal.Accent).FontWeight(600)
 		case chip.Hovered():
-			t.TextColor(pal.Text)
+			t.TextColor(pal.Bright)
 		default:
 			t.TextColor(pal.Muted)
 		}
 	})
-	if on {
+	switch {
+	case on:
 		chip.Background(pal.Chosen())
+	case chip.Hovered():
+		chip.Background(pal.Hover())
 	}
 	if key == "notes" {
 		chip.MarginStart(6)
@@ -524,9 +584,9 @@ func (p *Panel) notesChip(c *ui.Context, pal *design.Palette) {
 
 // kbd shows a key and what it does, as monocode's hints: the key in a chip.
 func (p *Panel) kbd(c *ui.Context, pal *design.Palette, key, does string) {
-	ui.Row(c).Gap(5).MarginEnd(10).Children(func() {
-		ui.Text(c, key).FontSize(p.sz.Caption).TextColor(pal.Muted).
-			PaddingX(4).Radius(design.RadiusChip).Border(1, pal.Border)
+	ui.Row(c).Gap(5).MarginEnd(10).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, key).FontSize(p.sz.Caption).FontWeight(500).TextColor(pal.Muted).
+			Background(pal.Well()).Padding(1, 5).Radius(4).Border(1, pal.Border)
 		ui.Text(c, does).FontSize(p.sz.Caption).TextColor(pal.Faint)
 	})
 }
@@ -570,6 +630,15 @@ func (p *Panel) fitButton(c *ui.Context, pal *design.Palette) {
 // copies the configuration prompt the panel shows, and the button gives way.
 func (p *Panel) runButton(c *ui.Context, pal *design.Palette) {
 	if p.unconfigured() {
+		btn := ui.Row(c.Key("run-setup")).Gap(5).PaddingX(10).PaddingY(4).MarginStart(4).MarginEnd(4).
+			Radius(design.RadiusChip).Background(pal.Accent).AlignItems(ui.Center).Cursor(ui.CursorPointer).Label("接入模型")
+		btn.Children(func() {
+			ui.Icon(c, keyIcon).Size(p.sz.Label, p.sz.Label).TextColor(pal.AccentText)
+			ui.Text(c, "接入模型").FontSize(p.sz.Label).FontWeight(700).TextColor(pal.AccentText)
+		})
+		if btn.Clicked() {
+			p.OpenModel()
+		}
 		return
 	}
 	fill, text := pal.Accent, pal.AccentText
@@ -577,10 +646,7 @@ func (p *Panel) runButton(c *ui.Context, pal *design.Palette) {
 		fill, text = pal.OperatorFill, pal.Operator
 	}
 	label := "执行"
-	if step := p.stepLabel(); step != "" {
-		label = step
-	}
-	run := ui.Row(c.Key("run")).Gap(6).PaddingX(10).PaddingY(4).MarginStart(4).MarginEnd(4).Radius(design.RadiusChip).Background(fill)
+	run := ui.Row(c.Key("run")).Gap(6).PaddingX(10).PaddingY(4).MarginStart(4).MarginEnd(4).Radius(design.RadiusChip).Background(fill).Cursor(ui.CursorPointer)
 	run.Children(func() {
 		ui.Text(c, "⏎").FontSize(p.sz.Label).TextColor(text)
 		ui.Text(c, label).FontSize(p.sz.Label).FontWeight(700).TextColor(text)
@@ -599,6 +665,9 @@ func (p *Panel) resultView(c *ui.Context, pal *design.Palette) {
 	if p.fixedLayout() {
 		result.Grow(1)
 	}
+	if p.stale() {
+		result.Opacity(0.72)
+	}
 	result.Draw(func(_ *ui.Painter, r ui.Rect) { p.resultH = r.H })
 	result.Children(func() {
 		// FollowAnimation also offsets rows that fit in mygo's List. Only
@@ -615,7 +684,7 @@ func (p *Panel) resultView(c *ui.Context, pal *design.Palette) {
 			// Override the list's previous following state and any pending
 			// end request even at Y=0, before the next line is measured.
 			p.list.ScrollTo(0, ui.Start)
-		} else if !p.list.FollowEnd && !p.greeting() && (p.fixedLayout() || p.panelH >= float32(p.place.maxHeight)-0.5) {
+		} else if !p.list.FollowEnd && (p.fixedLayout() || p.panelH >= float32(p.place.maxHeight)-0.5) {
 			// The app's own reply is read from its start; a model's
 			// reply keeps its end in view.
 			p.list.FollowEnd = true
@@ -636,26 +705,35 @@ func (p *Panel) resultView(c *ui.Context, pal *design.Palette) {
 	})
 }
 
-// edgeFade masks the result's content toward transparent along the edges
-// where scrolling cuts it, so that whatever is behind, the panel's tint or
-// the blurred desktop through it, shows as it does elsewhere: a color
-// painted over the edge would thicken a translucent background into a band.
-var edgeFade = shader.MustCompile(`package main
+// Only the edge strips need varying opacity. One unmodified blit draws
+// the center and avoids running a per-pixel shader over the entire view.
+type edgeFade struct{ top, bottom float32 }
 
-var Top float
-var Bottom float
-
-func ColorEffect(pos vec2, color vec4) vec4 {
-	a := 1.0
-	if Top > 0 {
-		a *= smoothstep(0, Top, pos.y)
+func (edgeFade) EffectMargin() ui.Point { return ui.Point{} }
+func (e edgeFade) PaintEffect(p *ui.Painter, r ui.Rect, b *ui.Bitmap, in ui.Point) {
+	scale := p.Scale()
+	draw := func(y, h, a float32) {
+		if h <= 0 {
+			return
+		}
+		src := ui.Rect{X: in.X, Y: in.Y + y*scale, W: r.W * scale, H: h * scale}
+		dst := ui.Rect{X: r.X, Y: r.Y + y, W: r.W, H: h}
+		p.ImageRegion(b, src, dst, ui.ImageOptions{Tint: ui.Hex("#ffffff").Alpha(a)})
 	}
-	if Bottom > 0 {
-		a *= smoothstep(0, Bottom, rectSize().y-pos.y)
+	top, bottom := min(e.top, r.H/2), min(e.bottom, r.H/2)
+	draw(top, r.H-top-bottom, 1)
+	for off := float32(0); off < max(top, bottom); off += 1 / scale {
+		h := min(1/scale, max(top, bottom)-off)
+		t := (off + h/2) / max(top, bottom)
+		a := t * t * (3 - 2*t)
+		if top > 0 {
+			draw(off, h, a)
+		}
+		if bottom > 0 {
+			draw(r.H-off-h, h, a)
+		}
 	}
-	return color * a
 }
-`)
 
 // fadeEdges fades the result's top while content is scrolled above it, and
 // its bottom while content continues below; an edge cutting nothing stays.
@@ -672,7 +750,21 @@ func (p *Panel) fadeEdges(list ui.Element) {
 	if top == 0 && bottom == 0 {
 		return
 	}
-	list.Effect(edgeFade.Effect(shader.Options{Uniforms: map[string]any{"Top": top, "Bottom": bottom}}))
+	if p.sess.Busy() {
+		// A growing reply changes every frame. Shade the two narrow
+		// strips directly without compositing the entire scroll layer.
+		col := p.pal.Background
+		list.DrawOver(func(pt *ui.Painter, r ui.Rect) {
+			if top > 0 {
+				pt.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: top}, ui.LinearGradient{From: col, To: col.Alpha(0), Angle: 180}, 0)
+			}
+			if bottom > 0 {
+				pt.FillGradient(ui.Rect{X: r.X, Y: r.Y + r.H - bottom, W: r.W, H: bottom}, ui.LinearGradient{From: col, To: col.Alpha(0)}, 0)
+			}
+		})
+		return
+	}
+	list.Effect(edgeFade{top, bottom})
 }
 
 // jumpButton goes back to the latest, and follows it again.
@@ -726,6 +818,15 @@ func (p *Panel) turnView(c *ui.Context, pal *design.Palette, i int) {
 		switch {
 		case t.Reply == "" && t.Status == session.Streaming:
 			p.thinking(c, pal)
+		case len(t.Reply) > 4096 && !p.sess.Operator && !strings.ContainsAny(t.Reply, "\n`\\*_~<[]|#&"):
+			ui.Column(c).Gap(0).Children(func() {
+				rest := t.Reply
+				for len(rest) > 0 {
+					i := splitText(rest, 1200)
+					ui.Text(c, rest[:i]).FontSize(p.sz.Body).TextColor(pal.Text).Selectable()
+					rest = rest[i:]
+				}
+			})
 		case t.Status == session.Streaming && p.sess.Operator:
 			markdown.Stream(c, operator.Visible(t.Reply), &p.md)
 		case t.Status == session.Streaming:
@@ -787,22 +888,97 @@ func (p *Panel) copyButton(c *ui.Context, pal *design.Palette, i int, tip string
 func (p *Panel) failure(c *ui.Context, pal *design.Palette, i int) {
 	t := &p.sess.Turns[i]
 	title, next := failureText(t.Err)
+	var le *llm.Error
+	status := 0
+	if errors.As(t.Err, &le) && le.Status != 0 {
+		status = le.Status
+	}
+	if fixable(t.Err) && (t.Reply != "" || !strings.Contains(next, "复制")) {
+		next = "复制配置提示词"
+	}
 	fix := fixable(t.Err)
+	copied := false
 	if fix && p.copiedTurn == i && c.Now().Sub(p.copiedAt) < design.MotionCopiedHold {
 		next = "已复制"
+		copied = true
 		c.After(design.MotionCopiedHold)
 	}
-	ui.Column(c.Key("failure")).Gap(2).PaddingStart(10).BorderStartWidth(2).BorderColor(pal.Danger).Children(func() {
-		ui.Text(c, title).FontSize(p.sz.Label).TextColor(pal.Bright)
-		line := ui.Text(c, next).FontSize(p.sz.Label).TextColor(pal.Muted)
-		if !fix {
-			return
+	box := ui.Column(c.Key("failure")).FillWidth().Gap(8).Padding(11, 13).Radius(design.RadiusBlock).
+		Background(pal.DangerFill()).Border(1, pal.DangerBorder())
+	expanded := ui.Local(box, "details", func() bool { return false })
+	box.Children(func() {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+			errCol := pal.DangerText()
+			ui.Icon(c, alertIcon).Size(14, 14).TextColor(errCol)
+			ui.Text(c, title).FontSize(p.sz.Label).FontWeight(600).TextColor(pal.Bright)
+			if status != 0 {
+				ui.Box(c).Background(pal.Danger.Alpha(0.15)).Radius(5).Padding(1.5, 6).Shrink(0).Children(func() {
+					ui.Text(c, fmt.Sprintf("HTTP %d", status)).Font(design.CodeFamily).FontFeatures("tnum").FontSize(p.sz.Caption).FontWeight(600).TextColor(errCol)
+				})
+			}
+			ui.Spacer(c)
+			if le != nil && t.Host != "" {
+				text, chev := "详情", chevronRightIcon
+				if *expanded {
+					text, chev = "收起", chevronDownIcon
+				}
+				det := ui.Row(c.Key("failure-details-toggle")).Gap(3).Padding(2, 6).Radius(5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+				col := pal.Muted
+				if det.Hovered() {
+					det.Background(pal.Hover())
+					col = pal.Bright
+				}
+				det.Children(func() {
+					ui.Text(c, text).FontSize(p.sz.Caption).TextColor(col)
+					ui.Icon(c, chev).Size(11, 11).TextColor(col)
+				})
+				if det.Clicked() {
+					*expanded = !*expanded
+				}
+			}
+		})
+		if *expanded && le != nil {
+			phase := "请求"
+			if t.Reply != "" {
+				phase = "接收回复"
+			}
+			ui.Box(c).FillWidth().Background(pal.Field()).Border(1, pal.BorderSoft()).Radius(6).Padding(6, 10).Children(func() {
+				ui.Text(c, fmt.Sprintf("%s · %s · %d ms · %s", t.Host, phase, t.Elapsed.Milliseconds(), le.Kind.String())).
+					Font(design.CodeFamily).FontFeatures("tnum").TextColor(pal.Muted).FontSize(p.sz.Caption)
+			})
 		}
-		if line.Hovered() {
-			line.TextColor(pal.Text)
-		}
-		if line.Clicked() {
-			p.copyTurn(i)
+		if fix {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+				iconActionButton(c, pal, "failure-model", "模型设置", slidersIcon, "", p.sz.Label, chosen, p.OpenModel)
+				copyIc, copyCol := copyIcon, pal.Text
+				copyBg, copyBorder := pal.Field(), pal.Border
+				if copied {
+					copyIc, copyCol = checkIcon, pal.Success()
+					copyBg, copyBorder = pal.SuccessFill(), pal.Success().Alpha(0.32)
+				}
+				copyBtn := ui.Row(c.Key("failure-copy")).Gap(5).Padding(5, 10).Radius(7).AlignItems(ui.Center).
+					Background(copyBg).Border(1, copyBorder).Cursor(ui.CursorPointer).Label(next)
+				if !copied && copyBtn.Hovered() {
+					copyBtn.Background(pal.Hover())
+					copyCol = pal.Bright
+				}
+				copyBtn.Children(func() {
+					ui.Icon(c, copyIc).Size(12, 12).TextColor(copyCol)
+					ui.Text(c, next).FontSize(p.sz.Label).TextColor(copyCol)
+				})
+				if copyBtn.Clicked() {
+					p.writeClipboard(p.agentPrompt())
+					p.copiedTurn, p.copiedAt = i, time.Now()
+				}
+			})
+		} else {
+			line := ui.Text(c, next).FontSize(p.sz.Label).TextColor(pal.Muted).Cursor(ui.CursorPointer)
+			if line.Clicked() && i == len(p.sess.Turns)-1 {
+				p.retry()
+			}
+			if line.Hovered() {
+				line.TextColor(pal.Bright)
+			}
 		}
 	})
 }
@@ -856,7 +1032,25 @@ func failureText(err error) (title, next string) {
 	if !errors.As(err, &le) {
 		return "请求没有完成。", "重试 ⏎"
 	}
+	switch le.Status {
+	case 402:
+		return "账户余额或可用额度不足。", "检查计费与额度"
+	case 405:
+		return "服务不接受这个请求路径。", "检查完整请求地址"
+	case 404:
+		return "找不到模型或接口。", "核对模型 ID 和请求路径"
+	case 401, 403:
+		return "认证失败或没有访问权限。", "⌘C 复制提示词"
+	case 200:
+		return "服务没有返回有效的流式文本。", "核对协议与请求路径"
+	}
 	switch le.Kind {
+	case llm.KindLocal:
+		return "无法连接本机模型。", "请启动本机服务后重试"
+	case llm.KindProxy:
+		return "无法通过代理连接。", "请检查系统代理设置"
+	case llm.KindService:
+		return "服务暂时不可用或输出中断。", "稍后重试 ⏎"
 	case llm.KindTimeout:
 		return "模型服务没有及时回应。", "稍后重试 ⏎"
 	case llm.KindOffline:
@@ -893,7 +1087,11 @@ func (p *Panel) followRow(c *ui.Context, pal *design.Palette) {
 				switch {
 				case k.Key == ui.KeyEnter && k.Mods == 0:
 					p.follow = k.Text()
-					p.send()
+					if p.follow == "" && p.sess.Last().Status == session.Failed {
+						p.retry()
+					} else {
+						p.send()
+					}
 					return true
 				case k.Key == ui.KeyEnter && k.Mods == ui.Cmd:
 					p.copyAndHide()
@@ -923,7 +1121,23 @@ func (p *Panel) latestActions(c *ui.Context, pal *design.Palette) {
 	}
 	i := len(p.sess.Turns) - 1
 	t := &p.sess.Turns[i]
-	if t.Status == session.Streaming || t.Reply == "" {
+	if t.Status == session.Streaming {
+		return
+	}
+	if t.Status == session.Failed && t.Reply == "" {
+		btn := ui.Row(c.Key("bar-retry")).Gap(5).PaddingX(10).PaddingY(4).MarginStart(4).MarginEnd(4).
+			Radius(design.RadiusChip).Background(pal.Chosen()).Border(1, pal.Accent.Alpha(0.32)).
+			AlignItems(ui.Center).Cursor(ui.CursorPointer).Label("重试")
+		btn.Children(func() {
+			ui.Icon(c, retryIcon).Size(p.sz.Label, p.sz.Label).TextColor(pal.Accent)
+			ui.Text(c, "重试").FontSize(p.sz.Label).FontWeight(600).TextColor(pal.Accent)
+		})
+		if btn.Clicked() {
+			p.retry()
+		}
+		return
+	}
+	if t.Reply == "" {
 		return
 	}
 	if t.Undoable {
@@ -932,13 +1146,8 @@ func (p *Panel) latestActions(c *ui.Context, pal *design.Palette) {
 	if !t.Local {
 		p.iconButton(c, pal, "retry", retryIcon, "重新生成", pal.Muted, p.retry)
 	}
-	if !p.greeting() {
-		p.copyAs(c, pal, t)
-	}
+	p.copyAs(c, pal, t)
 	tip := "复制 Markdown ⌘C"
-	if p.greeting() && p.unconfigured() {
-		tip = "复制配置提示词 ⌘C"
-	}
 	p.copyButton(c, pal, i, tip)
 }
 
@@ -969,8 +1178,6 @@ func (p *Panel) copyTurn(i int) {
 	}
 	t := &p.sess.Turns[i]
 	switch {
-	case p.greeting() && p.unconfigured():
-		p.writeClipboard(p.agentPrompt())
 	case t.Status == session.Failed && t.Reply == "" && fixable(t.Err):
 		p.writeClipboard(p.agentPrompt())
 	case t.Reply != "":
@@ -1024,7 +1231,7 @@ func (p *Panel) applyLevel() {
 func (p *Panel) setConfig(path string, value any, apply func(*config.Config)) {
 	data, _ := json.Marshal(value)
 	if p.deps.Operator.Apply != nil {
-		if _, err := p.deps.Operator.Apply([]config.Op{{Path: path, Value: data}}); err != nil {
+		if _, err := p.deps.Operator.Apply(p.deps.Store.Original(), []config.Op{{Path: path, Value: data}}); err != nil {
 			p.notice = "没有保存：" + err.Error()
 			return
 		}

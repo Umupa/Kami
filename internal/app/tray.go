@@ -5,12 +5,30 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"sync"
 )
 
-// trayIcon reduces the origami fox to pointed ears and cutout eyes. A template
+var trayIcons struct {
+	once       sync.Once
+	idle, busy []byte
+}
+
+// trayIcon returns a shared, read-only template PNG.
+func trayIcon(busy bool) []byte {
+	trayIcons.once.Do(func() {
+		trayIcons.idle = renderTrayIcon(false)
+		trayIcons.busy = renderTrayIcon(true)
+	})
+	if busy {
+		return trayIcons.busy
+	}
+	return trayIcons.idle
+}
+
+// renderTrayIcon reduces the origami fox to pointed ears and cutout eyes. A template
 // uses alpha alone so macOS can tint it on light, dark and selected menu bars.
 // The request indicator stays separate from the face at 18 points.
-func trayIcon(busy bool) []byte {
+func renderTrayIcon(busy bool) []byte {
 	const size, samples = 36, 4 // 18 points at 2x, with subpixel edge coverage.
 	face := [][2]float64{{3, 3}, {13, 9}, {23, 9}, {33, 3}, {30, 19}, {18, 31}, {6, 19}}
 	leftEye := [][2]float64{{8, 14}, {14, 17}, {15, 22}, {11, 19}}

@@ -9,12 +9,12 @@ import (
 )
 
 // Markdown returns how replies look in a palette: monocode's measures in
-// the theme's colors and the one font.
+// the theme's colors with separate body and code fonts.
 func Markdown(p *Palette, size float32) *markdown.Theme {
 	return &markdown.Theme{
 		FontSize:       size,
 		Font:           FontFamily,
-		CodeFont:       FontFamily,
+		CodeFont:       CodeFamily,
 		LineHeight:     LineHeightBody,
 		CodeLineHeight: 1.5,
 

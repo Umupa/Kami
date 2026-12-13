@@ -62,3 +62,28 @@ func TestContrast(t *testing.T) {
 		t.Error("WCAG threshold miscomputed")
 	}
 }
+
+func TestSemanticContrast(t *testing.T) {
+	for _, name := range ThemeNames {
+		t.Run(name, func(t *testing.T) {
+			p := Themes[name]
+			check := func(role string, fg, bg ui.Color) {
+				if r := Contrast(fg, bg); r < 4.5 {
+					t.Errorf("%s contrast %.2f < 4.5", role, r)
+				}
+			}
+			check("placeholder/field", p.Placeholder(), p.Field())
+			check("placeholder/card", p.Placeholder(), p.Card())
+			check("success/bg", p.Success(), p.Background)
+			check("success/card", p.Success(), p.Card())
+			check("success/fill-bg", p.Success(), composite(p.SuccessFill(), p.Background))
+			check("success/fill-card", p.Success(), composite(p.SuccessFill(), p.Card()))
+			check("warning/card", p.Warning(), p.Card())
+			check("warning/fill-card", p.Warning(), composite(p.WarningFill(), p.Card()))
+			check("danger/bg", p.DangerText(), p.Background)
+			check("danger/fill-bg", p.DangerText(), composite(p.DangerFill(), p.Background))
+			check("danger/fill-card", p.DangerText(), composite(p.DangerFill(), p.Card()))
+			check("danger/pill", p.DangerText(), composite(p.Danger.Alpha(0.15), composite(p.DangerFill(), p.Background)))
+		})
+	}
+}

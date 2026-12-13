@@ -6,6 +6,7 @@ import (
 	"image"
 	"io"
 	"log/slog"
+	"slices"
 	"testing"
 
 	"github.com/egoist/mygo"
@@ -24,7 +25,7 @@ func lifecycle(t *testing.T) (*Capturer, chan func(), chan Result) {
 		sys: backend{
 			access:  func() bool { return true },
 			display: func() mygo.Display { return mygo.Display{ID: 7, Bounds: mygo.Rectangle{Width: 16, Height: 12}} },
-			read:    func(context.Context, *macos.Image, macos.Rect) Result { return Result{Text: "text"} },
+			read:    func(context.Context, *macos.Image, macos.Rect, []string) Result { return Result{Text: "text"} },
 		},
 	}
 	t.Cleanup(c.Close)
@@ -34,7 +35,7 @@ func lifecycle(t *testing.T) (*Capturer, chan func(), chan Result) {
 func TestDeniedCaptureDoesNotAcquireOrPresent(t *testing.T) {
 	c, _, results := lifecycle(t)
 	c.sys.access = func() bool { return false }
-	c.sys.warm = func() { t.Error("denied capture loaded recognition") }
+	c.sys.warm = func([]string) { t.Error("denied capture loaded recognition") }
 	c.Start()
 	if c.Busy() || !errors.Is((<-results).Err, macos.ErrNoScreenAccess) {
 		t.Fatal("denied capture did not stop at the permission boundary")
@@ -44,7 +45,7 @@ func TestDeniedCaptureDoesNotAcquireOrPresent(t *testing.T) {
 func TestStartWarmsRecognitionBeforeAcquisition(t *testing.T) {
 	c, queue, results := lifecycle(t)
 	warmed := 0
-	c.sys.warm = func() { warmed++ }
+	c.sys.warm = func([]string) { warmed++ }
 	c.sys.freeze = func(context.Context, mygo.Display) (*macos.Image, error) {
 		if warmed == 0 {
 			t.Error("acquisition started before recognition warm-up")
@@ -58,6 +59,30 @@ func TestStartWarmsRecognitionBeforeAcquisition(t *testing.T) {
 		<-results
 		if warmed != i {
 			t.Fatalf("warm-ups: %d", warmed)
+		}
+	}
+}
+
+func TestCaptureLanguagesChangeBetweenCaptures(t *testing.T) {
+	c, queue, results := lifecycle(t)
+	c.sys.freeze = func(context.Context, mygo.Display) (*macos.Image, error) {
+		return macos.ImageFromRGBA(image.NewRGBA(image.Rect(0, 0, 16, 12)))
+	}
+	var warmed, read []string
+	c.sys.warm = func(langs []string) { warmed = langs }
+	c.sys.read = func(_ context.Context, _ *macos.Image, _ macos.Rect, langs []string) Result {
+		read = langs
+		return Result{}
+	}
+	c.SetLanguages("繁體中文", "日本語")
+	for _, want := range [][]string{{"zh-Hant", "ja-JP"}, {"ko-KR", "en-US"}} {
+		c.Start()
+		(<-queue)()
+		c.SetLanguages("한국어", "English")
+		c.finish(&ui.Rect{W: 8, H: 8})
+		(<-queue)()
+		if r := <-results; r.Err != nil || !slices.Equal(warmed, want) || !slices.Equal(read, want) {
+			t.Fatalf("warm %v, read %v, want %v, error %v", warmed, read, want, r.Err)
 		}
 	}
 }
@@ -142,7 +167,7 @@ func TestRepeatedCaptureReleasesPickerBeforeRecognition(t *testing.T) {
 			t.Error("dismiss retained capture pixels")
 		}
 	}
-	c.sys.read = func(_ context.Context, img *macos.Image, _ macos.Rect) Result {
+	c.sys.read = func(_ context.Context, img *macos.Image, _ macos.Rect, _ []string) Result {
 		if dismissed != presented {
 			t.Error("recognition started before picker dismissal")
 		}

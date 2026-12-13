@@ -21,7 +21,7 @@ func TestThemePrompt(t *testing.T) {
 		{"my-night", false, "my-night"}, {"auto", false, design.AutoLight}, {"auto", true, design.AutoDark},
 	} {
 		t.Run(tc.theme+tc.resolved, func(t *testing.T) {
-			s := State{Config: &config.Config{Theme: tc.theme, Model: &config.Model{APIKey: "secret-test-key"}}, File: []byte(`{"model":{"apiKey":"secret-test-key"},"models":[{"apiKey":"secret-test-key"}]}`), Palettes: palettes, Dark: tc.dark}
+			s := State{Config: &config.Config{Theme: tc.theme, Model: &config.Model{APIKey: "secret-test-key"}}, Question: "主题", Palettes: palettes, Dark: tc.dark}
 			prompt := System(s)
 			section := themeSection(s)
 			if strings.Contains(prompt, "secret-test-key") {
@@ -36,13 +36,28 @@ func TestThemePrompt(t *testing.T) {
 				}
 			}
 			for _, name := range design.ThemeNames {
-				if !strings.Contains(section, "- "+name+", ") {
+				if !strings.Contains(section, name) {
 					t.Errorf("missing theme %s", name)
 				}
 			}
-			if strings.Index(prompt, "## Custom themes") > strings.Index(prompt, "Permissions:") {
-				t.Error("theme section after permissions")
+			if !strings.Contains(prompt, "## Custom themes") || len(prompt) > 5120 {
+				t.Error("missing or unbounded theme section")
 			}
 		})
+	}
+}
+
+func TestOperatorStateIsAllowlisted(t *testing.T) {
+	c, err := config.Decode([]byte(`{"version":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Model = &config.Model{Endpoint: "https://private@example.test/chat?key=private", APIKey: "private", Headers: map[string]string{"X-Secret": "private"}, Body: map[string]any{"nested": map[string]any{"secret": "private"}}}
+	prompt := System(State{Config: c})
+	if len(prompt) > 5120 || strings.Contains(prompt, "private") || strings.Contains(prompt, "$defs") {
+		t.Fatal("unexpected context")
+	}
+	if _, _, err := ParsePlan("```kami-operator\n{\"ops\":[]}"); err == nil {
+		t.Fatal("accepted missing closing fence")
 	}
 }

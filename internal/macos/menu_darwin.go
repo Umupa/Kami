@@ -2,6 +2,8 @@ package macos
 
 import (
 	"fmt"
+	"slices"
+	"sync"
 
 	"github.com/ebitengine/purego/objc"
 )
@@ -26,10 +28,10 @@ func InstallMenuItemSymbol(title, symbol string) (func(), error) {
 		return nil, fmt.Errorf("menu symbol %q is unavailable", symbol)
 	}
 	stop := onMenuItemAdded(title, func(item objc.ID) { send(item, "setImage:", image) })
-	return func() {
+	return sync.OnceFunc(func() {
 		stop()
 		withPool(func() { send(image, "release") })
-	}, nil
+	}), nil
 }
 
 // InstallMenuItemBadge shows text at the trailing edge of newly created
@@ -47,34 +49,70 @@ func InstallMenuItemBadge(title, text string) (func(), error) {
 		return nil, fmt.Errorf("menu badges are unavailable")
 	}
 	stop := onMenuItemAdded(title, func(item objc.ID) { send(item, "setBadge:", badge) })
-	return func() {
+	return sync.OnceFunc(func() {
 		stop()
 		withPool(func() { send(badge, "release") })
-	}, nil
+	}), nil
 }
 
-// onMenuItemAdded calls apply with each native item titled title as a menu
-// adds it, and returns what stops it.
+// AppKit posts synchronously on the menu's thread. Registrations, delivery
+// and removal all run on the main thread. A title can have both icon and badge.
+type menuHook struct{ apply func(objc.ID) }
+
+var menuItems struct {
+	observer objc.ID
+	routes   map[string][]*menuHook
+}
+
+func menuItemAdded(_ objc.Block, notification objc.ID) {
+	menu := send(notification, "object")
+	index := send(send(notification, "userInfo"), "objectForKey:", nsString("NSMenuItemIndex"))
+	if index == 0 {
+		return
+	}
+	i := objc.Send[int](index, sel("integerValue"))
+	if i < 0 || i >= objc.Send[int](menu, sel("numberOfItems")) {
+		return
+	}
+	item := send(menu, "itemAtIndex:", i)
+	for _, hook := range menuItems.routes[goString(send(item, "title"))] {
+		hook.apply(item)
+	}
+}
+
 func onMenuItemAdded(title string, apply func(item objc.ID)) func() {
-	var observer objc.ID
-	withPool(func() {
-		block := objc.NewBlock(func(_ objc.Block, notification objc.ID) {
-			menu := send(notification, "object")
-			item := send(menu, "itemWithTitle:", nsString(title))
-			if item != 0 {
-				apply(item)
-			}
-		})
-		defer block.Release()
-		observer = send(send(class("NSNotificationCenter"), "defaultCenter"),
-			"addObserverForName:object:queue:usingBlock:", nsString("NSMenuDidAddItemNotification"), 0, 0, block)
-		send(observer, "retain")
-	})
-	return func() {
+	if menuItems.observer == 0 {
+		menuItems.routes = make(map[string][]*menuHook)
 		withPool(func() {
-			send(send(class("NSNotificationCenter"), "defaultCenter"), "removeObserver:", observer)
-			send(observer, "release")
+			block := objc.NewBlock(menuItemAdded)
+			defer block.Release()
+			center := send(class("NSNotificationCenter"), "defaultCenter")
+			menuItems.observer = send(center, "addObserverForName:object:queue:usingBlock:",
+				nsString("NSMenuDidAddItemNotification"), 0, 0, block)
+			send(menuItems.observer, "retain")
 		})
+	}
+	hook := &menuHook{apply}
+	menuItems.routes[title] = append(menuItems.routes[title], hook)
+	return func() {
+		hooks := menuItems.routes[title]
+		i := slices.Index(hooks, hook)
+		if i < 0 {
+			return
+		}
+		if len(hooks) > 1 {
+			menuItems.routes[title] = slices.Delete(hooks, i, i+1)
+			return
+		}
+		delete(menuItems.routes, title)
+		if len(menuItems.routes) != 0 {
+			return
+		}
+		withPool(func() {
+			send(send(class("NSNotificationCenter"), "defaultCenter"), "removeObserver:", menuItems.observer)
+			send(menuItems.observer, "release")
+		})
+		menuItems.observer, menuItems.routes = 0, nil
 	}
 }
 
@@ -93,11 +131,11 @@ const (
 // created it, as a status line does. It is found by the title it is created
 // with; MyGo changes the title later, never the image.
 type StatusMenuItem struct {
-	item     objc.ID
-	symbol   string
-	tint     Tint
-	observer objc.ID
-	images   map[string]objc.ID
+	item   objc.ID
+	symbol string
+	tint   Tint
+	stop   func()
+	images map[string]objc.ID
 }
 
 // WatchStatusMenuItem finds the native items created with title, the latest
@@ -108,23 +146,16 @@ func WatchStatusMenuItem(title string) (*StatusMenuItem, error) {
 		return nil, err
 	}
 	s := &StatusMenuItem{images: map[string]objc.ID{}}
-	withPool(func() {
-		block := objc.NewBlock(func(_ objc.Block, notification objc.ID) {
-			item := send(send(notification, "object"), "itemWithTitle:", nsString(title))
-			if item == 0 || item == s.item {
-				return
-			}
-			send(item, "retain")
-			if s.item != 0 {
-				send(s.item, "release")
-			}
-			s.item = item
-			s.apply()
-		})
-		defer block.Release()
-		s.observer = send(send(class("NSNotificationCenter"), "defaultCenter"),
-			"addObserverForName:object:queue:usingBlock:", nsString("NSMenuDidAddItemNotification"), 0, 0, block)
-		send(s.observer, "retain")
+	s.stop = onMenuItemAdded(title, func(item objc.ID) {
+		if item == s.item {
+			return
+		}
+		send(item, "retain")
+		if s.item != 0 {
+			send(s.item, "release")
+		}
+		s.item = item
+		s.apply()
 	})
 	return s, nil
 }
@@ -178,14 +209,19 @@ func tintColor(t Tint) objc.ID {
 
 // Close stops watching and releases the item. Main thread only.
 func (s *StatusMenuItem) Close() {
+	if s.stop == nil {
+		return
+	}
+	s.stop()
+	s.stop = nil
 	withPool(func() {
-		send(send(class("NSNotificationCenter"), "defaultCenter"), "removeObserver:", s.observer)
-		send(s.observer, "release")
 		if s.item != 0 {
 			send(s.item, "release")
+			s.item = 0
 		}
 		for _, img := range s.images {
 			send(img, "release")
 		}
+		s.images = nil
 	})
 }

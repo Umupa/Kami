@@ -36,7 +36,7 @@ func newOperatorHarness(t *testing.T, reply string) *operatorHarness {
 	oh.harness = newHarness(t, client)
 	oh.p.deps.Operator = Operator{
 		State: func() operator.State { return operator.State{Version: "0.1.0", Config: oh.p.cfg} },
-		Apply: func(ops []config.Op) ([]config.Change, error) {
+		Apply: func(_ []byte, ops []config.Op) ([]config.Change, error) {
 			oh.applied = append(oh.applied, ops)
 			return []config.Change{{Path: "shortcuts.capture", Before: `"control+option+s"`, After: `"option+s"`}}, nil
 		},
@@ -161,7 +161,7 @@ func TestOperatorCustomThemeContrast(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t, script{})
-			h.p.deps.Operator.Apply = func(ops []config.Op) ([]config.Change, error) {
+			h.p.deps.Operator.Apply = func(_ []byte, ops []config.Op) ([]config.Change, error) {
 				before, err := os.ReadFile(h.p.deps.Store.Path())
 				if err != nil {
 					return nil, err
@@ -177,7 +177,7 @@ func TestOperatorCustomThemeContrast(t *testing.T) {
 				return changes, nil
 			}
 			turn := &session.Turn{Reply: "已修改。\n```kami-operator\n" + `{"ops":[{"path":"themes","value":[{"id":"custom","base":"flexoki-night","colors":{"background":"#000000","text":"` + tc.text + `"}}]},{"path":"theme","value":"custom"}]}` + "\n```"}
-			h.p.finishOperator(turn)
+			h.p.finishOperator(turn, nil)
 			if !turn.Undoable {
 				t.Fatalf("ops not applied: %s", turn.Reply)
 			}
@@ -189,7 +189,7 @@ func TestOperatorCustomThemeContrast(t *testing.T) {
 			}
 			// An edit that leaves the theme alone says nothing about it.
 			other := &session.Turn{Reply: "已修改。\n```kami-operator\n" + `{"ops":[{"path":"launchAtLogin","value":true}]}` + "\n```"}
-			h.p.finishOperator(other)
+			h.p.finishOperator(other, nil)
 			if !other.Undoable || strings.Contains(other.Reply, "对比度") {
 				t.Fatalf("non-theme edit: %s", other.Reply)
 			}

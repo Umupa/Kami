@@ -131,7 +131,7 @@ func TestBusyUntilRecognitionIsDelivered(t *testing.T) {
 	c, tt, results := picker(t)
 	posted := make(chan func(), 1)
 	c.post = func(fn func()) { posted <- fn }
-	c.sys.read = func(context.Context, *macos.Image, macos.Rect) Result { return Result{Text: "recognized"} }
+	c.sys.read = func(context.Context, *macos.Image, macos.Rect, []string) Result { return Result{Text: "recognized"} }
 	tt.Frame()
 	tt.Press(10, 10)
 	tt.Release(590, 190)
@@ -156,7 +156,7 @@ func TestClosedCaptureIgnoresQueuedRecognition(t *testing.T) {
 	c, tt, results := picker(t)
 	posted := make(chan func(), 1)
 	c.post = func(fn func()) { posted <- fn }
-	c.sys.read = func(context.Context, *macos.Image, macos.Rect) Result { return Result{Text: "late"} }
+	c.sys.read = func(context.Context, *macos.Image, macos.Rect, []string) Result { return Result{Text: "late"} }
 	tt.Frame()
 	tt.Press(10, 10)
 	tt.Release(590, 190)
@@ -174,7 +174,7 @@ func TestEscapeDuringRecognitionDoesNotCancelIt(t *testing.T) {
 	c, tt, results := picker(t)
 	posted := make(chan func(), 1)
 	c.post = func(fn func()) { posted <- fn }
-	c.sys.read = func(context.Context, *macos.Image, macos.Rect) Result { return Result{Text: "recognized"} }
+	c.sys.read = func(context.Context, *macos.Image, macos.Rect, []string) Result { return Result{Text: "recognized"} }
 	tt.Frame()
 	tt.Press(10, 10)
 	tt.Release(590, 190)
@@ -192,7 +192,10 @@ func TestSelectionClampsAndUsesBothImageAxes(t *testing.T) {
 	}
 	c, tt, results := picker(t)
 	var gotRegion macos.Rect
-	c.sys.read = func(_ context.Context, _ *macos.Image, r macos.Rect) Result { gotRegion = r; return Result{} }
+	c.sys.read = func(_ context.Context, _ *macos.Image, r macos.Rect, _ []string) Result {
+		gotRegion = r
+		return Result{}
+	}
 	tt.Frame()
 	tt.Press(500, 150)
 	tt.Move(900, 400)

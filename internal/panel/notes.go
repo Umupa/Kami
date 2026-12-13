@@ -15,13 +15,19 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Umupa/Kami/internal/design"
+	"github.com/Umupa/Kami/internal/macos"
 	"github.com/Umupa/Kami/internal/note"
 )
 
 // Notes mode is the last tab of the mode bar: scratch notes, saved as they
 // are typed, with no model behind them. Its state lives as long as the app.
 type notes struct {
-	store *note.Store
+	scan                uint64
+	store               *note.Store
+	generation          uint64
+	search              noteSearch
+	editor, preview     noteSurface
+	undoImage, inserted string
 	// all are the notes as last listed and written, the most recently
 	// edited first; loaded once the first listing came back.
 	all    []note.Note
@@ -106,6 +112,7 @@ func (p *Panel) setNotesDir(dir string) {
 		return
 	}
 	if p.notes.store != nil {
+		p.notes.changed()
 		p.leaveNote()
 	}
 	p.notes = notes{store: note.NewStore(dir, p.deps.Trash), carets: map[string]int{}, caretPending: -1}
@@ -121,25 +128,55 @@ func (p *Panel) refreshNotes() {
 	if store == nil {
 		return
 	}
-	p.background(func() {
-		list, err := store.List()
-		p.post(func() {
-			if p.notes.store != store {
+	p.notes.scan++
+	id, version := p.notes.scan, p.notes.generation
+	var scan note.Scan
+	var batch fileJob
+	batch = func() func() {
+		list, done, err := store.ListChunk(&scan, 128)
+		return func() {
+			if p.notes.store != store || p.notes.scan != id {
 				return
 			}
 			if err != nil {
-				p.deps.Log.Warn("list notes", "err", err)
 				p.notes.err = "读不到笔记目录"
+				return
+			}
+			if p.notes.generation != version {
+				p.refreshNotes()
+				return
+			}
+			if !done {
+				p.enqueue(batch)
+				return
 			}
 			p.listed(list)
-		})
-	})
+		}
+	}
+	p.enqueue(batch)
 }
 
 // listed takes a listing: the open note is read again when its file
 // changed elsewhere and it has no edits of its own.
 func (p *Panel) listed(list []note.Note) {
 	n := &p.notes
+	n.changed()
+	for path, w := range p.files.failed {
+		if filepath.Dir(path) != n.store.Dir {
+			continue
+		}
+		found := false
+		for i, f := range list {
+			if f.Name == w.name {
+				list[i] = note.Note{Name: w.name, Text: w.text, Modified: f.Modified}
+				found = true
+				break
+			}
+		}
+		if !found {
+			list = append(list, note.Note{Name: w.name, Text: w.text, Modified: time.Now()})
+		}
+	}
 	n.all, n.loaded = list, true
 	if n.cur == "" {
 		if len(list) > 0 && n.text == "" {
@@ -165,7 +202,15 @@ func (p *Panel) openNote(name string) {
 	p.leaveNote()
 	for _, f := range n.all {
 		if f.Name == name {
+			n.saving = false
 			n.cur, n.text, n.saved, n.seen, n.exists = f.Name, f.Text, f.Text, f.Text, true
+			key := filepath.Join(n.store.Dir, name)
+			if w := p.files.pending[key]; w != nil && !w.trash {
+				n.text, n.seen, n.saved, n.exists = w.text, w.text, w.before, w.exists
+			}
+			if w := p.files.failed[key]; w != nil {
+				n.text, n.seen, n.saved, n.exists = w.text, w.text, w.before, w.exists
+			}
 			n.caretPending, n.focusNote = n.carets[name], !n.listOpen
 			p.deps.Log.Info("note open", "name", name)
 			return
@@ -191,7 +236,11 @@ func (p *Panel) startNote(text string) {
 	if n.store == nil {
 		return
 	}
-	n.cur = n.store.NewName(func(name string) bool {
+	n.cur = n.store.DraftName(func(name string) bool {
+		key := filepath.Join(n.store.Dir, name)
+		if n.cur == name || p.files.pending[key] != nil || p.files.failed[key] != nil {
+			return true
+		}
 		for _, f := range n.all {
 			if f.Name == name {
 				return true
@@ -199,6 +248,7 @@ func (p *Panel) startNote(text string) {
 		}
 		return false
 	})
+	n.saving = false
 	n.text, n.saved, n.seen, n.exists = text, "", text, false
 	n.caretPending, n.focusNote = utf8.RuneCountInString(text), !n.listOpen
 	n.order = nil
@@ -208,51 +258,9 @@ func (p *Panel) startNote(text string) {
 	p.deps.Log.Info("note new", "name", n.cur)
 }
 
-// leaveNote saves the open note as it is left, and removes it when it was
-// emptied: there is nothing in it to get back.
-func (p *Panel) leaveNote() {
-	n := &p.notes
-	if n.cur == "" {
-		return
-	}
-	if strings.TrimSpace(n.text) != "" {
-		p.saveNote()
-		return
-	}
-	if n.exists {
-		if err := n.store.Remove(n.cur); err != nil {
-			p.deps.Log.Warn("remove empty note", "err", err)
-			return
-		}
-		p.dropNote(n.cur)
-		n.exists, n.saved = false, n.text
-		p.deps.Log.Info("note removed empty", "name", n.cur)
-	}
-}
-
-// saveNote writes the open note if it changed. A blank note is not
-// written as it is typed; leaving it removes it.
-func (p *Panel) saveNote() {
-	n := &p.notes
-	if n.cur == "" || n.text == n.saved || strings.TrimSpace(n.text) == "" {
-		return
-	}
-	start := time.Now()
-	mod, err := n.store.Write(n.cur, n.text)
-	if err != nil {
-		p.deps.Log.Warn("save note", "err", err)
-		n.err = "笔记没有保存，稍后会重试"
-		return
-	}
-	n.saved, n.exists, n.err = n.text, true, ""
-	p.dropNote(n.cur)
-	n.all = append([]note.Note{{Name: n.cur, Text: n.text, Modified: mod}}, n.all...)
-	note.Sort(n.all)
-	p.deps.Log.Debug("note saved", "name", n.cur, "took", time.Since(start))
-}
-
 // dropNote takes a note out of the list.
 func (p *Panel) dropNote(name string) {
+	p.notes.changed()
 	all := p.notes.all[:0]
 	for _, f := range p.notes.all {
 		if f.Name != name {
@@ -270,49 +278,39 @@ func (p *Panel) noteEdited() {
 		return
 	}
 	n.seen, n.editAt, n.order = n.text, time.Now(), nil
+	if n.text != n.inserted {
+		n.undoImage, n.inserted = "", ""
+	}
+	if n.store != nil {
+		if w := p.files.failed[filepath.Join(n.store.Dir, n.cur)]; w != nil {
+			w.text = n.text
+		}
+	}
 	if n.saving {
 		return
 	}
 	n.saving = true
-	p.after(saveDelay, p.saveWhenPaused)
+	store, cur := n.store, n.cur
+	p.after(saveDelay, func() {
+		if p.notes.store == store && p.notes.cur == cur {
+			p.saveWhenPaused()
+		}
+	})
 }
 
 func (p *Panel) saveWhenPaused() {
 	n := &p.notes
 	if wait := saveDelay - time.Since(n.editAt); wait > 0 {
-		p.after(wait, p.saveWhenPaused)
+		store, cur := n.store, n.cur
+		p.after(wait, func() {
+			if p.notes.store == store && p.notes.cur == cur {
+				p.saveWhenPaused()
+			}
+		})
 		return
 	}
 	n.saving = false
 	p.saveNote()
-}
-
-// deleteNote moves a note to the Trash; the open one gives way to the
-// latest of the others, or a blank note.
-func (p *Panel) deleteNote(name string) {
-	n := &p.notes
-	open := name == n.cur
-	if open && !n.exists {
-		n.text = ""
-		return
-	}
-	if err := n.store.Delete(name); err != nil {
-		p.deps.Log.Warn("delete note", "err", err)
-		n.err = "没能移到废纸篓"
-		return
-	}
-	p.dropNote(name)
-	delete(n.carets, name)
-	p.deps.Log.Info("note trashed", "name", name)
-	if !open {
-		return
-	}
-	n.cur, n.text, n.saved, n.seen, n.exists = "", "", "", "", false
-	if len(n.all) > 0 {
-		p.openNote(n.all[0].Name)
-	} else {
-		p.startNote("")
-	}
 }
 
 // stepNote opens the note before (-1) or after (1) the open one, in the
@@ -375,29 +373,6 @@ func (p *Panel) closeList() {
 	}
 }
 
-// listRows are the notes the search finds, the open one first, and whether
-// its last row makes a note of what was searched. The open note leads, so
-// that the row after it is the one before.
-func (p *Panel) listRows() ([]note.Match, bool) {
-	n := &p.notes
-	all := make([]note.Note, 0, len(n.all)+1)
-	if n.cur != "" && strings.TrimSpace(n.text) != "" {
-		mod := time.Now()
-		for _, f := range n.all {
-			if f.Name == n.cur {
-				mod = f.Modified
-			}
-		}
-		all = append(all, note.Note{Name: n.cur, Text: n.text, Modified: mod})
-	}
-	for _, f := range n.all {
-		if f.Name != n.cur {
-			all = append(all, f)
-		}
-	}
-	return note.Search(all, n.query), strings.TrimSpace(n.query) != ""
-}
-
 // listKey handles a key in the list's search field.
 func (p *Panel) listKey(k ui.TextKey) bool {
 	n := &p.notes
@@ -451,11 +426,21 @@ func (p *Panel) takeRow(rows []note.Match, i int) {
 // noteView is the open note, which stays as it is under the list.
 func (p *Panel) noteView(c *ui.Context, pal *design.Palette) {
 	n := &p.notes
+	for key := range p.files.failed {
+		ui.Row(c).FillWidth().Gap(8).Padding(7, design.SpaceX).Background(pal.DangerFill()).BorderWidth(0, 0, 1, 0).BorderColor(pal.DangerBorder()).AlignItems(ui.Center).Children(func() {
+			errCol := pal.DangerText()
+			ui.Icon(c, alertIcon).Size(13, 13).TextColor(errCol)
+			ui.Text(c, filepath.Base(key)).Font(design.CodeFamily).FontSize(p.sz.Caption).FontWeight(600).TextColor(errCol).Grow(1).Shrink(1).MinWidth(0).MaxLines(1)
+			setupButton(c, pal, "另存副本", p.sz.Caption, chosen, func() { p.recoverFile(key, true) })
+			setupButton(c, pal, "放弃草稿并重读", p.sz.Caption, outline, func() { p.recoverFile(key, false) })
+		})
+		break
+	}
 	if m, ok := p.chosenNote(); ok && m.Name != n.cur {
 		// The note chosen in the list shows in the editor's place, at the
 		// editor's height, until Enter opens it or Esc goes back.
 		text := m.Text
-		pre := p.noteText(c, pal, ui.TextAreaBase(c.Key("note-preview-"+m.Name), &text).ReadOnly(true).Label("笔记预览"), text)
+		pre := p.noteText(c, pal, &n.preview, ui.TextAreaBufferBase(c.Key("note-preview-"+m.Name), n.preview.sync(&text)).ReadOnly(true).Label("笔记预览"), text)
 		if n.editorH > 0 && p.fixedHeight == 0 {
 			pre.Height(n.editorH)
 		} else {
@@ -463,11 +448,21 @@ func (p *Panel) noteView(c *ui.Context, pal *design.Palette) {
 		}
 		return
 	}
-	in := p.noteText(c, pal, ui.TextAreaBase(c.Key("note-"+n.cur), &n.text).Bind(&n.in).
+	in := p.noteText(c, pal, &n.editor, ui.TextAreaBufferBase(c.Key("note-"+n.cur), n.editor.sync(&n.text)).Bind(&n.in).
 		Placeholder("随手记点什么…  ⌘N 新建  ⌘P 全部笔记").Label("笔记"), n.text)
+	if n.store != nil {
+		if w := p.files.pending[filepath.Join(n.store.Dir, n.cur)]; w != nil && w.trash {
+			in.ReadOnly(true)
+		}
+	}
 	in.OnPaste(p.pasteImage)
 	in.OnTextKey(func(k ui.TextKey) bool {
-		n.text = k.Text()
+		n.editor.sync(&n.text)
+		if k.Key == ui.KeyZ && k.Mods == ui.Cmd && n.inserted != "" && n.text == n.inserted {
+			n.text, n.undoImage, n.inserted = n.undoImage, "", ""
+			n.editor.sync(&n.text)
+			return true
+		}
 		switch {
 		case k.Key == ui.KeyTab && k.Mods == 0:
 			p.cycleMode(1)
@@ -522,13 +517,21 @@ func (p *Panel) pasteImage(text string) bool {
 		return false
 	}
 	store, name, start := n.store, n.cur, time.Now()
-	p.background(func() {
+	anchor, caret, original := n.anchor, n.carets[name], n.text
+	p.enqueue(func() func() {
 		data, err := load()
 		path := ""
 		if err == nil {
 			path, err = store.SaveImage(name, data, ext)
 		}
-		p.post(func() {
+		return func() {
+			w := p.files.pending[filepath.Join(store.Dir, name)]
+			if n.store != store || n.cur != name || n.text != original || n.carets[name] != caret || n.anchor != anchor || w != nil && w.trash {
+				if path != "" {
+					p.enqueue(func() func() { _ = os.Remove(filepath.Join(store.Dir, path)); return nil })
+				}
+				return
+			}
 			if err != nil {
 				p.deps.Log.Warn("paste image", "err", err, "bytes", len(data))
 				n.err = "图片没有保存"
@@ -542,8 +545,11 @@ func (p *Panel) pasteImage(text string) bool {
 				return
 			}
 			n.err = ""
+			n.undoImage = n.text
 			p.insertNote(note.ImageLink(path))
-		})
+			n.inserted = n.text
+			p.saveNote()
+		}
 	})
 	return true
 }
@@ -608,11 +614,17 @@ func readClipboardImage(text string) (func() ([]byte, error), string) {
 	if text != "" || !slices.Contains(formats, transfer.PNG) {
 		return nil, ""
 	}
-	data, err := mygo.Clipboard.ReadFormat(transfer.PNG)
-	if err != nil || len(data) == 0 {
+	read, err := macos.ImageReader()
+	if err != nil {
 		return nil, ""
 	}
-	return func() ([]byte, error) { return data, nil }, ".png"
+	return func() ([]byte, error) {
+		raw, err := read()
+		if err != nil {
+			return nil, err
+		}
+		return note.ClipboardPNG(raw)
+	}, ".png"
 }
 
 // noteSize sizes a note's text area: it fills a panel the user resized, and
@@ -631,10 +643,9 @@ func (p *Panel) noteSize(in ui.Element) {
 }
 
 // noteText styles a note's text area, the editor or a preview.
-func (p *Panel) noteText(c *ui.Context, pal *design.Palette, in ui.Element, text string) ui.Element {
-	return in.Shrink(0).FontSize(p.sz.Source).LineHeight(design.LineHeightSource).TextColor(pal.Bright).
-		PaddingX(design.SpaceX).PaddingY(design.SpaceSourceY).
-		TextRanges(noteRanges(text, pal)...)
+func (p *Panel) noteText(c *ui.Context, pal *design.Palette, s *noteSurface, in ui.Element, text string) ui.Element {
+	in.Shrink(0).FontSize(p.sz.Source).LineHeight(design.LineHeightSource).TextColor(pal.Bright).PaddingX(design.SpaceX).PaddingY(design.SpaceSourceY)
+	return s.decorate(c, in, text, pal)
 }
 
 // chosenNote is the note of the list's chosen row, while the list is open.
@@ -666,9 +677,7 @@ func listSel(idx, n int, create bool) int {
 }
 
 // noteRanges colors a note's Markdown, which stays as typed.
-func noteRanges(text string, pal *design.Palette) []ui.TextRange {
-	spans := note.Highlight(text)
-	ranges := make([]ui.TextRange, 0, len(spans))
+func noteRanges(ranges []ui.TextRange, spans []note.Span, pal *design.Palette) []ui.TextRange {
 	for _, s := range spans {
 		r := ui.TextRange{Start: s.Start, End: s.End}
 		switch s.Kind {
@@ -730,6 +739,10 @@ func (p *Panel) listContent(c *ui.Context, pal *design.Palette) {
 		}
 	})
 	ui.Divider(c).Background(pal.Border)
+	if n.search.pending {
+		ui.Text(c, "搜索中…").Padding(16).TextColor(pal.Muted)
+		return
+	}
 	if len(rows) == 0 && !create {
 		ui.Column(c).Padding(16, 18).Gap(5).Children(func() {
 			ui.Text(c, "还没有笔记").FontSize(p.sz.Label).FontWeight(600).TextColor(pal.Muted)
@@ -739,18 +752,30 @@ func (p *Panel) listContent(c *ui.Context, pal *design.Palette) {
 		return
 	}
 	now := time.Now()
-	ui.Scroll(c.Key("rows")).Grow(1).Shrink(1).MinHeight(0).Padding(4, 6, 6, 6).Gap(1).Children(func() {
-		group := ""
-		for i, m := range rows {
-			// The rows go by when they were edited, under the day they
-			// fall on, which their times then leave out.
-			if g := dayGroup(m.Modified, now); g != group {
-				group = g
-				ui.Text(c, g).FontSize(p.sz.Caption).TextColor(pal.Faint).Padding(8, 10, 3, 10)
-			}
-			p.listRow(c, pal, i, m, i == sel, now)
+	count := len(rows)
+	if create {
+		count++
+	}
+	list := &n.search.list
+	list.Key = func(i int) any {
+		if i >= len(rows) {
+			return ""
 		}
-		if create {
+		return rows[i].Name
+	}
+	if n.reveal && sel >= 0 {
+		list.ScrollIntoView(sel)
+	}
+	ui.List(c.Key("rows"), list, count, func(i int) {
+		if i < len(rows) {
+			m := rows[i]
+			ui.Column(c).Children(func() {
+				if g := dayGroup(m.Modified, now); i == 0 || dayGroup(rows[i-1].Modified, now) != g {
+					ui.Text(c, g).FontSize(p.sz.Caption).TextColor(pal.Faint).Padding(8, 10, 3, 10)
+				}
+				p.listRow(c, pal, i, m, i == sel, now)
+			})
+		} else {
 			row := ui.Row(c.Key("create")).Gap(8).Padding(8, 10).Radius(design.RadiusBlock).AlignItems(ui.Center)
 			p.rowState(row, pal, sel == len(rows))
 			row.Children(func() {
@@ -761,7 +786,7 @@ func (p *Panel) listContent(c *ui.Context, pal *design.Palette) {
 				p.takeRow(rows, len(rows))
 			}
 		}
-	})
+	}).Grow(1).Shrink(1).MinHeight(0).Padding(4, 6, 6, 6).Gap(1)
 	n.reveal = false
 	ui.Divider(c).Background(pal.Border)
 	ui.Row(c).Shrink(0).PaddingX(12).PaddingY(7).Children(func() {
@@ -783,9 +808,7 @@ func (p *Panel) rowState(row ui.Element, pal *design.Palette, chosen bool) {
 	switch {
 	case chosen:
 		row.Background(pal.Chosen()).BorderStartWidth(2).BorderColor(pal.Accent)
-		if p.notes.reveal {
-			row.ScrollIntoView()
-		}
+
 	case row.Hovered():
 		row.Background(pal.Hover()).BorderStartWidth(2).BorderColor(pal.Accent.Alpha(0))
 	default:
@@ -838,7 +861,7 @@ func (p *Panel) listRow(c *ui.Context, pal *design.Palette, i int, m note.Match,
 			}
 			ui.Text(c, rowTime(m.Modified, now)).FontSize(p.sz.Caption).TextColor(pal.Faint).Shrink(0)
 		})
-		switch line := note.Summary(m.Text); {
+		switch line := m.Note.Summary(); {
 		case m.Line != "":
 			marked(c, m.Line, m.Spans, pal).FontSize(p.sz.Caption).TextColor(pal.Muted).MinWidth(0).MaxLines(1)
 		case line != "":
@@ -847,7 +870,9 @@ func (p *Panel) listRow(c *ui.Context, pal *design.Palette, i int, m note.Match,
 	})
 	if row.Clicked() {
 		rows, _ := p.listRows()
-		p.takeRow(rows, i)
+		if i < len(rows) && rows[i].Name == m.Name {
+			p.takeRow(rows, i)
+		}
 	}
 }
 
@@ -898,7 +923,7 @@ var listIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" v
 func (p *Panel) noteBar(c *ui.Context, pal *design.Palette) {
 	n := &p.notes
 	if n.err != "" {
-		ui.Text(c, n.err).FontSize(p.sz.Caption).TextColor(pal.Danger).MarginEnd(10)
+		ui.Text(c, n.err).FontSize(p.sz.Caption).TextColor(pal.DangerText()).MarginEnd(10)
 	}
 	col := pal.Muted
 	if n.listOpen {

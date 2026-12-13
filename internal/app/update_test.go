@@ -1,7 +1,12 @@
 package app
 
 import (
+	"context"
 	"testing"
+
+	"github.com/egoist/mygo"
+
+	"github.com/Umupa/Kami/internal/config"
 
 	"github.com/Umupa/Kami/internal/panel"
 )
@@ -66,5 +71,54 @@ func TestUpdateShown(t *testing.T) {
 		if updateLabel(panel.UpdateState{Phase: phase}, "") != "" {
 			t.Errorf("phase %d shows a menu line", phase)
 		}
+	}
+}
+
+func TestUpdateChecksJoinAndRespectDismissal(t *testing.T) {
+	u := &updates{}
+	if !u.beginCheck(false) || u.beginCheck(true) || u.asked != panel.UpdateChecking {
+		t.Fatal("duplicate check or no manual feedback")
+	}
+	u.Later()
+	update := &mygo.Update{Version: "2"}
+	if !u.finishCheck(update, panel.UpdateLatest, "1") {
+		t.Fatal("menu missed update")
+	}
+	if _, ok := u.Offer(); ok || u.asked != 0 {
+		t.Fatal("dismissed check reopened")
+	}
+	if !u.beginCheck(true) {
+		t.Fatal("new check did not start")
+	}
+	u.state.Phase = panel.UpdateDownloading
+	if u.finishCheck(&mygo.Update{Version: "3"}, panel.UpdateLatest, "1") || u.found != update || u.state.Phase != panel.UpdateDownloading || u.beginCheck(true) {
+		t.Fatal("check superseded installation")
+	}
+	u.state.Phase = panel.UpdateReady
+	if u.beginCheck(false) {
+		t.Fatal("check after installation")
+	}
+}
+
+func TestClosedCheckStaysClosed(t *testing.T) {
+	u := &updates{}
+	u.beginCheck(true)
+	u.Later()
+	if u.finishCheck(nil, panel.UpdateCheckFailed, "1") || u.asked != 0 {
+		t.Fatal("error restored a closed check")
+	}
+	u.beginCheck(true)
+	if !u.finishCheck(nil, panel.UpdateReadOnly, "1") || u.asked != panel.UpdateReadOnly {
+		t.Fatal("missing install hint")
+	}
+}
+
+func TestModelCheckCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a := app{cancelCheck: cancel}
+	a.check(config.Model{Auth: config.AuthBearer})
+	if ctx.Err() != context.Canceled || a.cancelCheck != nil || a.checks == 0 || a.conn.known {
+		t.Fatal("old connection survived a switch to a missing key")
 	}
 }

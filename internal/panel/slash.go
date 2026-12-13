@@ -44,10 +44,27 @@ func themeTyped(src string) bool {
 	return strings.HasPrefix(src, themeCommand) && (len(src) == len(themeCommand) || src[len(themeCommand)] == ' ')
 }
 
+type menuSnapshot struct {
+	src, closed     string
+	cfg             *config.Config
+	pal             *design.Palette
+	captured, notes bool
+	kind            menuKind
+	items           []item
+}
+
 // menu returns the menu the source calls for, with its items filtered by
 // what is typed.
 func (p *Panel) menu(pal *design.Palette) (menuKind, []item) {
+	cache := &p.menuCache
+	if cache.cfg == p.cfg && cache.pal == pal && cache.src == p.source && cache.closed == p.menuClosed && cache.notes == p.noteMode() && cache.captured == p.capturedSource() {
+		return cache.kind, cache.items
+	}
 	kind, items := p.menuItems(pal)
+	if len(items) == 0 {
+		kind = menuNone
+	}
+	*cache = menuSnapshot{p.source, p.menuClosed, p.cfg, pal, p.capturedSource(), p.noteMode(), kind, items}
 	if len(items) == 0 {
 		// Nothing matches what is typed: no menu, the source is a request.
 		return menuNone, nil
@@ -71,6 +88,13 @@ func (p *Panel) menuItems(pal *design.Palette) (menuKind, []item) {
 	case themeTyped(src):
 		return menuThemes, p.themeItems(strings.TrimSpace(src[len(themeCommand):]))
 	case isOperator:
+		if p.unconfigured() {
+			return menuTopics, filter([]item{
+				{key: "模型", title: "接入模型", take: func(p *Panel, set func(string)) { set(""); p.OpenModel() }},
+				{key: "权限", title: "查看权限", take: func(p *Panel, set func(string)) { set(""); p.OpenPermissions() }},
+				{key: "主题", title: "切换主题", take: func(p *Panel, set func(string)) { set("/theme ") }},
+			}, request)
+		}
 		if strings.ContainsAny(request, " \t") {
 			return menuNone, nil
 		}
@@ -84,18 +108,22 @@ func (p *Panel) menuItems(pal *design.Palette) (menuKind, []item) {
 func (p *Panel) commandItems(query string, pal *design.Palette) []item {
 	all := []item{{key: "/operator", title: "Operator", desc: "用一句话查看或修改 Kami 的设置", color: pal.Operator,
 		take: func(p *Panel, set func(string)) { set(operator.Command + " "); p.caretToEnd = true }},
-		{key: themeCommand, title: "主题",
+		{key: themeCommand, title: "主题", desc: "实时预览并切换 18 套配色",
 			take: func(p *Panel, set func(string)) { set(themeCommand + " "); p.caretToEnd = true }}}
 	for i, m := range p.modes {
 		all = append(all, item{key: "/" + m.ID, title: m.Name, desc: clip(m.Desc),
 			take: func(p *Panel, set func(string)) { p.setMode(i); set("") }})
 	}
-	all = append(all, item{key: "/note", title: "笔记",
+	all = append(all, item{key: "/note", title: "笔记", desc: "随手记下 Markdown 笔记",
 		take: func(p *Panel, set func(string)) { set(""); p.setMode(len(p.modes)) }})
 	if p.deps.Updates.Check != nil {
 		all = append(all, item{key: "/update", title: "检查更新", desc: "当前 " + p.deps.Updates.Version,
 			take: func(p *Panel, set func(string)) { set(""); p.checkUpdate() }})
 	}
+	all = append(all,
+		item{key: "/model", title: "模型设置", desc: "接入或更换模型 · ⌘,", take: func(p *Panel, set func(string)) { set(""); p.OpenModel() }},
+		item{key: "/permissions", title: "权限", desc: "管理选区与截图权限", take: func(p *Panel, set func(string)) { set(""); p.OpenPermissions() }},
+	)
 	return filter(all, "/"+query)
 }
 
@@ -291,7 +319,7 @@ func (p *Panel) menuView(c *ui.Context, pal *design.Palette) {
 		list := ui.Scroll(c.Key("items")).MaxHeight(260).Gap(1)
 		list.Children(func() {
 			for i, it := range items {
-				row := ui.Row(c.Key(it.key)).Gap(10).Padding(6, 10).Radius(design.RadiusChip)
+				row := ui.Row(c.Key(it.key)).Gap(10).Padding(6, 10).Radius(design.RadiusChip).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 				switch {
 				case i == sel:
 					row.Background(chosen).BorderStartWidth(2).BorderColor(bar)
@@ -306,15 +334,18 @@ func (p *Panel) menuView(c *ui.Context, pal *design.Palette) {
 					if color.A == 0 {
 						color = pal.Bright
 					}
-					ui.Text(c, it.key).FontSize(p.sz.Label).FontWeight(600).TextColor(color).Width(150).MaxLines(1)
+					kt := ui.Text(c, it.key).FontSize(p.sz.Label).FontWeight(600).TextColor(color).Width(150).MaxLines(1)
+					if kind == menuCommands {
+						kt.Font(design.CodeFamily)
+					}
 					if len(it.swatch) > 0 {
 						ui.Row(c).Gap(3).Children(func() {
 							for _, col := range it.swatch {
-								ui.Box(c).Size(12, 12).Radius(2).Background(col).Border(1, pal.Border)
+								ui.Box(c).Size(12, 12).Radius(3).Background(col).Border(1, pal.Border)
 							}
 						})
 					}
-					ui.Text(c, it.title).FontSize(p.sz.Label).TextColor(pal.Text).MinWidth(70)
+					ui.Text(c, it.title).FontSize(p.sz.Label).TextColor(pal.Text).MinWidth(72)
 					ui.Text(c, it.desc).FontSize(p.sz.Caption).TextColor(pal.Muted).Grow(1).MaxLines(1)
 				})
 				if row.Clicked() {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -45,6 +46,7 @@ var (
 	cfMachPortCreateRunLoopSource func(alloc, port uintptr, order int) uintptr
 	cfRunLoopGetMain              func() uintptr
 	cfRunLoopAddSource            func(loop, source, mode uintptr)
+	releaseTapRef                 func(ref uintptr)
 	cfRunLoopCommonModes          uintptr
 )
 
@@ -62,12 +64,26 @@ func load() error {
 		}
 		purego.RegisterLibFunc(&cgEventTapCreate, cg, "CGEventTapCreate")
 		purego.RegisterLibFunc(&cgEventTapEnable, cg, "CGEventTapEnable")
-		purego.RegisterLibFunc(&cgEventGetFlags, cg, "CGEventGetFlags")
+		flags, err := purego.Dlsym(cg, "CGEventGetFlags")
+		if err != nil {
+			loadErr = err
+			return
+		}
+		// The main run loop delivers events serially. Reuse the argument
+		// storage that would otherwise escape on every SyscallN.
+		var arg [1]uintptr
+		cgEventGetFlags = func(event uintptr) uint64 {
+			arg[0] = event
+			v, _, _ := purego.SyscallN(flags, arg[:]...)
+			arg[0] = 0
+			return uint64(v)
+		}
 		purego.RegisterLibFunc(&cgPreflightListenEventAccess, cg, "CGPreflightListenEventAccess")
 		purego.RegisterLibFunc(&cgRequestListenEventAccess, cg, "CGRequestListenEventAccess")
 		purego.RegisterLibFunc(&cfMachPortCreateRunLoopSource, cf, "CFMachPortCreateRunLoopSource")
 		purego.RegisterLibFunc(&cfRunLoopGetMain, cf, "CFRunLoopGetMain")
 		purego.RegisterLibFunc(&cfRunLoopAddSource, cf, "CFRunLoopAddSource")
+		purego.RegisterLibFunc(&releaseTapRef, cf, "CFRelease")
 		p, err := purego.Dlsym(cf, "kCFRunLoopCommonModes")
 		if err != nil {
 			loadErr = err
@@ -89,11 +105,15 @@ func RequestListenAccess() bool {
 	return load() == nil && cgRequestListenEventAccess()
 }
 
+type keyTap struct {
+	port uintptr
+	fn   func(KeyEvent)
+}
+
 var (
-	tapMu    sync.Mutex
-	tapPort  uintptr
-	tapFn    func(KeyEvent)
-	callback = purego.NewCallback(onTapEvent)
+	tapMu     sync.Mutex
+	activeTap atomic.Pointer[keyTap]
+	callback  = purego.NewCallback(onTapEvent)
 )
 
 // WatchKeys calls fn, on the main thread, for every key press and modifier
@@ -106,7 +126,7 @@ func WatchKeys(fn func(KeyEvent)) error {
 	}
 	tapMu.Lock()
 	defer tapMu.Unlock()
-	if tapPort != 0 {
+	if activeTap.Load() != nil {
 		return errors.New("macos: keys are already watched")
 	}
 	mask := uint64(1)<<eventKeyDown | uint64(1)<<eventFlagsChanged
@@ -119,26 +139,28 @@ func WatchKeys(fn func(KeyEvent)) error {
 	}
 	source := cfMachPortCreateRunLoopSource(0, port, 0)
 	if source == 0 {
+		releaseTapRef(port)
 		return fmt.Errorf("macos: CFMachPortCreateRunLoopSource failed")
 	}
+	// Publish the port before the run loop can deliver a disable event.
+	activeTap.Store(&keyTap{port: port, fn: fn})
 	cfRunLoopAddSource(cfRunLoopGetMain(), source, cfRunLoopCommonModes)
+	releaseTapRef(source)
 	cgEventTapEnable(port, true)
-	tapPort, tapFn = port, fn
 	return nil
 }
 
 func onTapEvent(proxy uintptr, typ uint32, event uintptr, info uintptr) uintptr {
-	tapMu.Lock()
-	port, fn := tapPort, tapFn
-	tapMu.Unlock()
+	tap := activeTap.Load()
+	if tap == nil {
+		return event
+	}
 	switch typ {
 	case eventTapDisabledByTO, eventTapDisabledByUsr:
-		if port != 0 {
-			cgEventTapEnable(port, true)
-		}
+		cgEventTapEnable(tap.port, true)
 	case eventKeyDown, eventFlagsChanged:
-		if fn != nil {
-			fn(KeyEvent{Flags: cgEventGetFlags(event), KeyDown: typ == eventKeyDown})
+		if tap.fn != nil {
+			tap.fn(KeyEvent{Flags: cgEventGetFlags(event), KeyDown: typ == eventKeyDown})
 		}
 	}
 	return event

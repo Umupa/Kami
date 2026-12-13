@@ -29,23 +29,24 @@ func (anthropicMessages) headers(h http.Header) {
 	h.Set("anthropic-version", "2023-06-01")
 }
 
-func (anthropicMessages) event(name, data string, onText func(string)) (bool, error) {
-	if data == "" {
+func (anthropicMessages) event(name string, data []byte, onText func(string)) (bool, error) {
+	if len(data) == 0 {
 		return false, nil
 	}
 	var ev struct {
 		Type  string `json:"type"`
 		Delta struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
+			StopReason string `json:"stop_reason"`
+			Type       string `json:"type"`
+			Text       string `json:"text"`
 		} `json:"delta"`
 		Error *struct {
 			Type    string `json:"type"`
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal([]byte(data), &ev); err != nil {
-		return false, &Error{Kind: KindConfig, Detail: "unreadable stream event: " + truncate(data), Err: err}
+	if err := json.Unmarshal(data, &ev); err != nil {
+		return false, &Error{Kind: KindConfig, Detail: "unreadable stream event: " + truncate(string(data)), Err: err}
 	}
 	if name == "" {
 		name = ev.Type
@@ -54,6 +55,10 @@ func (anthropicMessages) event(name, data string, onText func(string)) (bool, er
 	case "content_block_delta":
 		if ev.Delta.Type == "text_delta" && ev.Delta.Text != "" {
 			onText(ev.Delta.Text)
+		}
+	case "message_delta":
+		if ev.Delta.StopReason == "max_tokens" || ev.Delta.StopReason == "model_context_window_exceeded" {
+			return false, &Error{Kind: KindService, Detail: "incomplete reply"}
 		}
 	case "message_stop":
 		return true, nil

@@ -22,7 +22,7 @@ type Operator struct {
 	State func() operator.State
 	// Apply applies edits to config.json and returns what changed; Undo
 	// puts back the file as it was before the last Apply.
-	Apply func(ops []config.Op) ([]config.Change, error)
+	Apply func(before []byte, ops []config.Op) ([]config.Change, error)
 	Undo  func() bool
 	// Run runs an action a reply asked for.
 	Run func(action string)
@@ -71,7 +71,7 @@ func (p *Panel) answerLocally(t *session.Turn) {
 
 // finishOperator applies what an operator reply asked for and says what
 // changed at its end.
-func (p *Panel) finishOperator(t *session.Turn) {
+func (p *Panel) finishOperator(t *session.Turn, before []byte) {
 	plan, ok, err := operator.ParsePlan(t.Reply)
 	t.Reply = operator.Visible(t.Reply)
 	switch {
@@ -82,9 +82,10 @@ func (p *Panel) finishOperator(t *session.Turn) {
 		return
 	}
 	if len(plan.Ops) > 0 && p.deps.Operator.Apply != nil {
-		changes, err := p.deps.Operator.Apply(plan.Ops)
+		changes, err := p.deps.Operator.Apply(before, plan.Ops)
 		if err != nil {
 			t.Reply += "\n\n---\n\n没有修改，因为改完的配置不合法：\n\n" + quoteLines(err.Error())
+			return
 		} else {
 			t.Reply += operator.ChangesText(changes)
 			t.Undoable = len(changes) > 0

@@ -30,7 +30,7 @@ func NewManager(log *slog.Logger) *Manager { return &Manager{log: log} }
 
 // Apply replaces the registered shortcuts with bindings. A shortcut that
 // cannot be registered, as one another app holds, is logged and skipped.
-func (m *Manager) Apply(bindings []Binding) {
+func (m *Manager) Apply(bindings []Binding) (failed []string) {
 	for _, acc := range m.registered {
 		mygo.GlobalShortcut.Unregister(acc)
 	}
@@ -46,12 +46,14 @@ func (m *Manager) Apply(bindings []Binding) {
 		}
 		acc := Accelerator(sc)
 		if err := mygo.GlobalShortcut.Register(acc, b.Action); err != nil {
+			failed = append(failed, sc.Glyphs())
 			m.log.Warn("register shortcut", "name", b.Name, "shortcut", b.Shortcut, "err", err)
 			continue
 		}
 		m.log.Info("registered shortcut", "name", b.Name, "accelerator", acc)
 		m.registered = append(m.registered, acc)
 	}
+	return failed
 }
 
 // Accelerator spells a key combination as MyGo's global shortcuts take it.

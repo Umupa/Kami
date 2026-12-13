@@ -25,12 +25,19 @@ type capturedRequest struct {
 	err    error
 }
 
-// captureServer records one request and answers with an empty body.
+// captureServer records one request and answers with one text event for the protocol.
 func captureServer(t *testing.T) (*httptest.Server, <-chan capturedRequest) {
 	t.Helper()
 	ch := make(chan capturedRequest, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if strings.Contains(string(body), `"input"`) {
+			fmt.Fprintln(w, `data: {"type":"response.output_text.delta","delta":"ok"}`)
+		} else {
+			fmt.Fprintln(w, `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"},"choices":[{"delta":{"content":"ok"}}]}`)
+		}
+		fmt.Fprintln(w)
 		ch <- capturedRequest{
 			method: r.Method,
 			path:   r.URL.Path,
@@ -181,8 +188,8 @@ type readEvent struct {
 
 func collectEvents(r io.Reader) ([]readEvent, error) {
 	var got []readEvent
-	err := readEvents(r, func(name, data string) error {
-		got = append(got, readEvent{name: name, data: data})
+	err := readEvents(r, func(name string, data []byte) error {
+		got = append(got, readEvent{name: name, data: string(data)})
 		return nil
 	})
 	return got, err
@@ -241,7 +248,7 @@ func TestReadEvents(t *testing.T) {
 func TestReadEventsStopsOnError(t *testing.T) {
 	sentinel := errors.New("stop")
 	calls := 0
-	err := readEvents(strings.NewReader("data: a\n\ndata: b\n\n"), func(string, string) error {
+	err := readEvents(strings.NewReader("data: a\n\ndata: b\n\n"), func(string, []byte) error {
 		calls++
 		return sentinel
 	})
@@ -269,7 +276,7 @@ func TestStatusErrorKinds(t *testing.T) {
 		{"gateway timeout", http.StatusGatewayTimeout, `{"error":"timeout"}`, KindTimeout},
 		{"payload too large", http.StatusRequestEntityTooLarge, `{"error":"too large"}`, KindTooLong},
 		{"rate limited", http.StatusTooManyRequests, `{"error":"slow down"}`, KindLimited},
-		{"server error", http.StatusInternalServerError, `{"error":"boom"}`, KindUnknown},
+		{"server error", http.StatusInternalServerError, `{"error":"boom"}`, KindService},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -344,8 +351,8 @@ func TestConnectionRefused(t *testing.T) {
 	client := &http.Client{Transport: &http.Transport{}}
 	err = (HTTP{Client: client}).Stream(context.Background(), Request{Model: model}, func(string) {})
 	e := requireLLMError(t, err)
-	if e.Kind != KindOffline {
-		t.Errorf("Kind = %v, want %v (detail %q)", e.Kind, KindOffline, e.Detail)
+	if e.Kind != KindLocal {
+		t.Errorf("Kind = %v, want %v (detail %q)", e.Kind, KindLocal, e.Detail)
 	}
 }
 
@@ -382,10 +389,6 @@ func TestContextCanceledMidStream(t *testing.T) {
 	}
 }
 
-// TestContextDeadlineExceeded is skipped because transportError in http.go
-// returns context.Canceled for every parent-context failure, though Client
-// documents ctx.Err(). It is left here to show the failing expectation; do not
-// fix it in this change.
 func TestContextDeadlineExceeded(t *testing.T) {
 
 	release := make(chan struct{})
@@ -398,6 +401,9 @@ func TestContextDeadlineExceeded(t *testing.T) {
 	defer cancel()
 	model := config.Model{Endpoint: srv.URL, Format: config.FormatChatCompletions, Model: "m"}
 	err := (HTTP{Client: srv.Client()}).Stream(ctx, Request{Model: model}, func(string) {})
+	if e := requireLLMError(t, err); e.Kind != KindLocal {
+		t.Fatalf("loopback timeout classified as %s", e.Kind)
+	}
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("error = %v, want context.DeadlineExceeded", err)
 	}
@@ -496,5 +502,150 @@ func TestMaxTokensLimitIsConfig(t *testing.T) {
 	e := statusError(400, `{"error":{"message":"max_tokens: 200000 > 64000, which is the maximum allowed"}}`)
 	if e.Kind != KindConfig {
 		t.Errorf("Kind = %v, want config", e.Kind)
+	}
+}
+
+func TestBoundedSSE(t *testing.T) {
+	got, err := collectEvents(strings.NewReader("\xef\xbb\xbfevent: head\r\n: tick\r\ndata: first\r\ndata: " + strings.Repeat("a", 8192) + "\r\n\r\ndata: final"))
+	if err != nil || len(got) != 3 || got[1].name != "head" || got[1].data != "first\n"+strings.Repeat("a", 8192) || got[2].data != "final" {
+		t.Fatal(err, len(got))
+	}
+	part := "data: " + strings.Repeat("x", 1<<20) + "\n"
+	if _, err := collectEvents(strings.NewReader(strings.Repeat(part, 16))); err == nil {
+		t.Fatal("oversized event accepted")
+	}
+}
+
+func TestRedactHeaderVariants(t *testing.T) {
+	for _, scheme := range []string{"", "bEaReR ", "Basic ", "Token ", "ApiKey ", "Api-Key ", "Custom\t "} {
+		m := config.Model{Auth: config.AuthNone, Headers: map[string]string{"Authorization": "  " + scheme + "sample%2Bvalue/123  "}}
+		for _, echo := range []string{"sample%2Bvalue/123", "sample+value/123", "sample%2Bvalue%2F123", "sample%252Bvalue%2F123"} {
+			if got := Redact(echo, m); got != hidden {
+				t.Errorf("scheme %q did not mask credential", scheme)
+			}
+		}
+	}
+}
+
+func TestRedactRawQuery(t *testing.T) {
+	for query, echoes := range map[string][]string{
+		"key=tok+extra":                    {"tok+extra", "tok extra", "tok%2Bextra", "tok", "extra"},
+		"key=tok%2Bextra":                  {"tok%2Bextra", "tok+extra", "tok%252Bextra", "tok", "extra"},
+		"key=tok;foo=b":                    {"tok", "b"},
+		"key=first&standalone%2Fitem;flag": {"first", "standalone/item", "standalone%2Fitem", "flag"},
+		"key=bad%zz":                       {"bad%zz"},
+	} {
+		m := config.Model{Endpoint: "https://example.org/v1?" + query}
+		for _, echo := range append(echoes, query) {
+			if got := Redact(echo, m); got != hidden {
+				t.Errorf("unmasked query %q echo %q", query, echo)
+			}
+		}
+		if got := SafeEndpoint(m.Endpoint); got != "https://example.org/v1" {
+			t.Errorf("unsafe endpoint for %q", query)
+		}
+	}
+}
+
+func TestRedactOverlappingValues(t *testing.T) {
+	m := config.Model{APIKey: "prefix", Headers: map[string]string{"Authorization": "Bearer prefix-longer"}, Body: map[string]any{"data": []any{"prefix-longest"}}}
+	if got := Redact("prefix-longer prefix-longest prefix", m); got != "•••• •••• ••••" {
+		t.Error("overlapping values revealed part of a credential")
+	}
+}
+
+func TestEchoedCredentialsInHTTPFailures(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		srv := newSSEServer(t, func(w http.ResponseWriter, r *http.Request) {
+			const detail = `{"error":{"message":"test-credential query-token+extra padded-value"}}`
+			if stream {
+				writeEvent(w, "", detail)
+			} else {
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, detail)
+			}
+		})
+		m := config.Model{Endpoint: srv.URL + "?key=query-token%2Bextra;foo=b", Format: config.FormatChatCompletions, Auth: config.AuthNone,
+			Headers: map[string]string{"Authorization": "Bearer test-credential", "X-Api-Key": "  padded-value  "}}
+		err := (HTTP{Client: srv.Client()}).Stream(t.Context(), PingRequest(m, ""), func(string) {})
+		e := requireLLMError(t, err)
+		if strings.Contains(e.Detail, "test-credential") || strings.Contains(e.Detail, "query-token") || strings.Contains(e.Detail, "padded-value") || !strings.Contains(e.Detail, hidden) {
+			t.Errorf("unmasked service failure, stream=%t", stream)
+		}
+	}
+}
+
+func TestHTMLAdvice(t *testing.T) {
+	for status, kind := range map[int]Kind{200: KindConfig, 404: KindConfig, 407: KindProxy} {
+		srv := newSSEServer(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(status)
+			fmt.Fprint(w, "<html>login</html>")
+		})
+		m := config.Model{Endpoint: srv.URL, Format: config.FormatChatCompletions}
+		err := (HTTP{Client: srv.Client()}).Stream(t.Context(), PingRequest(m, ""), func(string) {})
+		e := requireLLMError(t, err)
+		if e.Kind != kind || e.Status != status || !strings.Contains(e.Detail, "端点路径") || !strings.Contains(e.Detail, "代理登录页") {
+			t.Errorf("unexpected HTML diagnostic: %v", e)
+		}
+	}
+}
+
+func TestPreviewRedactsBeforeJSONEncoding(t *testing.T) {
+	const credential = "sample<value>&"
+	m := config.Model{Model: "model-" + credential, Format: config.FormatResponses, Body: map[string]any{"store": true}}
+	req := PingRequest(m, credential)
+	req.Messages[0].Content = credential
+	_, data, err := Preview(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !json.Valid(data) || strings.Contains(string(data), "sample") || !strings.Contains(string(data), `"store": false`) {
+		t.Error("unsafe or misleading preview")
+	}
+	if req.Messages[0].Content != credential {
+		t.Error("preview mutated original message")
+	}
+}
+
+func TestNewNestedBodyDropsNulls(t *testing.T) {
+	extra := map[string]any{"outer": map[string]any{"inner": map[string]any{"removed": nil, "kept": true}}}
+	body := map[string]any{"outer": "scalar"}
+	mergeBody(body, extra)
+	want := map[string]any{"outer": map[string]any{"inner": map[string]any{"kept": true}}}
+	if !reflect.DeepEqual(body, want) || reflect.DeepEqual(extra, want) {
+		t.Fatalf("body: %v, original: %v", body, extra)
+	}
+}
+
+func TestRedactPercentEscapeCase(t *testing.T) {
+	for _, tc := range []struct{ value, echo string }{
+		{"DemoMarker%2Fsample", "DemoMarker%2fsample"},
+		{"DemoMarker%2fsample", "DemoMarker%2Fsample"},
+		{"DemoMarker%2Bsample", "DemoMarker%2bsample"},
+		{"DemoMarker%2bsample", "DemoMarker%2Bsample"},
+		{"DemoMarker%2fX%2BY%Ab%cd", "DemoMarker%2FX%2bY%aB%Cd"},
+		{"DemoMarker/sample", "DemoMarker%2fsample"},
+	} {
+		m := config.Model{Endpoint: "https://example.org/?api_key=" + tc.value}
+		const other = "keep%2fCase%2b %bg"
+		if got := Redact(other+" "+tc.echo+" "+tc.echo, m); got != other+" "+hidden+" "+hidden {
+			t.Errorf("escape variant %q was not masked precisely", tc.echo)
+		}
+	}
+	m := config.Model{Endpoint: "https://example.org/?q=DemoMarker%2Fsample"}
+	const other = "demomarker%2fsample DemoMarker%2fSample DemoMarker%2gsample"
+	if got := Redact(other, m); got != other {
+		t.Error("changed ordinary characters or unrelated escapes")
+	}
+}
+
+func TestMergeBodyPreservesArrayContents(t *testing.T) {
+	body := map[string]any{"items": []any{"old"}}
+	extra := map[string]any{"items": []any{map[string]any{"d": nil, "z": 2}, nil}}
+	mergeBody(body, extra)
+	want := map[string]any{"items": []any{map[string]any{"d": nil, "z": 2}, nil}}
+	if !reflect.DeepEqual(body, want) {
+		t.Fatalf("merged body = %#v, want %#v", body, want)
 	}
 }

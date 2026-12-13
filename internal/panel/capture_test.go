@@ -105,7 +105,7 @@ func TestEmptyCaptureSupersedesStreamingSession(t *testing.T) {
 	if h.p.source != "" || h.p.sess != nil || h.p.notice != "截图里没有识别到文字" {
 		t.Fatal("empty capture retained the previous conversation")
 	}
-	h.p.finish(old, 0, context.Canceled)
+	h.p.finish(old, 0, context.Canceled, nil)
 	if old.Last().Status != session.Stopped || h.p.sess != nil {
 		t.Fatal("late request restored the old session")
 	}

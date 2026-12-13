@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -72,7 +73,7 @@ func TestDecodeFullConfig(t *testing.T) {
 	if strong.Headers["X-Trace-Id"] != "abc" {
 		t.Errorf("strong.Headers = %v, want X-Trace-Id abc", strong.Headers)
 	}
-	if strong.Body["max_tokens"] != float64(8192) {
+	if strong.Body["max_tokens"] != json.Number("8192") {
 		t.Errorf("strong.Body[max_tokens] = %v, want 8192", strong.Body["max_tokens"])
 	}
 
@@ -393,7 +394,7 @@ func TestDecodeHeadersAndBodyAreFreeForm(t *testing.T) {
 	if got := cfg.Model.Headers["x-custom"]; got != "v" {
 		t.Errorf("Headers[x-custom] = %q, want v", got)
 	}
-	if got := cfg.Model.Body["temperature"]; got != 0.1 {
+	if got := cfg.Model.Body["temperature"]; got != json.Number("0.1") {
 		t.Errorf("Body[temperature] = %v, want 0.1", got)
 	}
 	if _, ok := cfg.Model.Body["nested"]; !ok {
@@ -462,4 +463,104 @@ func decodeProblems(t *testing.T, data string) []Problem {
 		t.Fatalf("error is %T, want *Error", err)
 	}
 	return ce.Problems
+}
+
+func TestDecodeRejectsExplicitNull(t *testing.T) {
+	for _, key := range []string{"$schema", "version", "model", "modes", "shortcuts", "myLanguage", "foreignLanguage", "font", "fontSize", "theme", "themes", "background", "notesDir", "launchAtLogin", "showInDock"} {
+		input := `{"version":1,"` + key + `":null}`
+		if key == "version" {
+			input = `{"version":null}`
+		}
+		p := decodeProblems(t, input)[0]
+		if p.Path != key || !strings.Contains(p.Message, "null") {
+			t.Errorf("null %s: %v", key, p)
+		}
+	}
+	const model = `"model":{"model":"m","format":"responses","endpoint":"https://example.org",`
+	for fields, path := range map[string]string{
+		`"modes":[null]`:                      "modes[0]",
+		`"modes":[{"id":"ask","name":null}]`:  "modes[0].name",
+		`"shortcuts":{"panel":null}`:          "shortcuts.panel",
+		`"themes":[{"colors":{"text":null}}]`: "themes[0].colors.text",
+		model + `"apiKey":null}`:              "model.apiKey",
+		model + `"headers":{"X-Test":null}}`:  "model.headers.X-Test",
+		model + `"body":null}`:                "model.body",
+	} {
+		p := decodeProblems(t, `{"version":1,`+fields+`}`)[0]
+		if p.Path != path || !strings.Contains(p.Message, "null") {
+			t.Errorf("null %s: %v", path, p)
+		}
+	}
+	if _, err := Decode([]byte(`{"version":1,` + model + `"body":{"nested":{"drop":null}}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := decodeSettings([]byte(`{"version":1,"theme":"gruvbox","model":null}`)); err != nil || c.Theme != "gruvbox" {
+		t.Fatalf("model isolation: %v, %v", c, err)
+	}
+	if _, err := decodeSettings([]byte(`{"version":1,"fontSize":null,"model":null}`)); err == nil {
+		t.Fatal("model isolation accepted invalid settings")
+	}
+}
+
+func TestDecodeExplicitValues(t *testing.T) {
+	for fields, want := range map[string]string{
+		`"fontSize":0`:          "11 到 22",
+		`"fontSize":10.9999999`: "11 到 22",
+		`"fontSize":22.0000001`: "11 到 22",
+		`"fontSize":"large"`:    "数字",
+		`"myLanguage":""`:       "不能为空",
+		`"foreignLanguage":""`:  "不能为空",
+	} {
+		p := decodeProblems(t, `{"version":1,`+fields+`}`)[0]
+		if !strings.HasPrefix(fields, `"`+p.Path+`"`) || !strings.Contains(p.Message, want) {
+			t.Errorf("%s: %v", fields, p)
+		}
+	}
+	for _, size := range []string{"11", "22"} {
+		if _, err := Decode([]byte(`{"version":1,"fontSize":` + size + `}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDecodeEncodingAndPosition(t *testing.T) {
+	for input, want := range map[string]string{
+		"":                      "配置文件为空",
+		" \r\n\t ":              "配置文件为空",
+		"{":                     "第 1 行第 2 列",
+		"{\n  \"version\":1,\n": "第 3 行第 1 列",
+		"{\n\"中文\":\"😺\xff\"}":  "第 2 行第 8 列",
+		"{\n\"中文\":!}":          "第 2 行第 6 列",
+		"\xff":                  "第 1 行第 1 列",
+	} {
+		p := decodeProblems(t, input)[0]
+		if !strings.Contains(p.Message, want) || strings.Contains(input, "\xff") && !strings.Contains(p.Message, "UTF-8") {
+			t.Errorf("%q: got %v, want %s", input, p, want)
+		}
+	}
+	if _, err := Decode([]byte(`{"version":1,"myLanguage":"�"}`)); err != nil {
+		t.Fatalf("valid replacement character: %v", err)
+	}
+}
+
+func TestDecodeRejectsEmptyOverrides(t *testing.T) {
+	for fields, path := range map[string]string{
+		`"theme":""`:                       "theme",
+		`"font":""`:                        "font",
+		`"background":""`:                  "background",
+		`"notesDir":""`:                    "notesDir",
+		`"modes":[{"id":"ask","name":""}]`: "modes[0].name",
+		`"modes":[{"id":"ask"},{"id":"translate","prompt":""}]`: "modes[1].prompt",
+	} {
+		t.Run(path, func(t *testing.T) {
+			ps := decodeProblems(t, `{"version":1,`+fields+`}`)
+			if len(ps) != 1 || ps[0].Path != path || !strings.Contains(ps[0].Message, "不能为空") {
+				t.Errorf("unexpected problems: %v", ps)
+			}
+		})
+	}
+	c, err := Decode([]byte(`{"version":1,"modes":[{"id":"ask"},{"id":"translate"}]}`))
+	if err != nil || c.Theme != DefaultTheme || c.Background != Backgrounds[0] || c.Font != Fonts[0] || c.NotesDir != "" || len(c.Modes) != 2 {
+		t.Fatalf("omitted settings: %+v, %v", c, err)
+	}
 }

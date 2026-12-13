@@ -143,12 +143,15 @@ func TestResolveCustomModeProblems(t *testing.T) {
 		{ID: "one"},
 		{ID: "two", Name: "Two"},
 		{ID: "three", Prompt: "Do the thing."},
+		{ID: "four", Name: "　 \t", Prompt: " \r\n"},
 	}}
 	wantPaths := []string{
 		"modes[0].name",
 		"modes[0].prompt",
 		"modes[1].prompt",
 		"modes[2].name",
+		"modes[3].name",
+		"modes[3].prompt",
 	}
 
 	modes, err := Resolve(cfg)

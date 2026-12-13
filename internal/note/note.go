@@ -4,6 +4,7 @@
 package note
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -11,7 +12,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Ext is the extension of a note's file.
@@ -21,13 +25,41 @@ const Ext = ".md"
 type Note struct {
 	// Name is the file's name, which never changes: it is when the note
 	// was made, so that its title can change without a rename.
-	Name     string
-	Text     string
-	Modified time.Time
+	Name           string
+	Text           string
+	Modified       time.Time
+	title, summary string
+	indexed        bool
 }
 
 // Title is the note's first line without its leading Markdown marks.
-func (n Note) Title() string { return Title(n.Text) }
+func (n Note) Title() string {
+	if n.indexed {
+		return n.title
+	}
+	return Title(n.Text)
+}
+func (n Note) Summary() string {
+	if n.indexed {
+		return n.summary
+	}
+	return Summary(n.Text)
+}
+func (n Note) Indexed() Note {
+	if !n.indexed {
+		n.title, n.summary = Title(n.Text), Summary(n.Text)
+		n.indexed = true
+	}
+	return n
+}
+
+type cachedNote struct {
+	note    Note
+	info    fs.FileInfo
+	changed syscall.Timespec
+}
+
+const cacheBudget = 24 << 20
 
 // Store reads and writes the notes of a directory. Its methods are safe
 // from one goroutine at a time.
@@ -36,7 +68,9 @@ type Store struct {
 	// Trash moves a file to the Trash; nil removes it for good.
 	Trash func(path string) error
 	// now is the clock that names new notes.
-	now func() time.Time
+	now   func() time.Time
+	cache map[string]cachedNote
+	reads int
 }
 
 // NewStore returns the store of dir, which is made on the first write.
@@ -44,28 +78,74 @@ func NewStore(dir string, trash func(string) error) *Store {
 	return &Store{Dir: dir, Trash: trash, now: time.Now}
 }
 
-// List reads every note, the most recently edited first.
+// Scan holds one directory generation. The caller can yield between
+// chunks to handle a pending save before continuing the scan.
+type Scan struct {
+	entries []os.DirEntry
+	cache   map[string]cachedNote
+	notes   []Note
+	budget  int
+}
+
 func (s *Store) List() ([]Note, error) {
-	entries, err := os.ReadDir(s.Dir)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+	var scan Scan
+	notes, _, err := s.ListChunk(&scan, 0)
+	return notes, err
+}
+
+func (s *Store) ListChunk(scan *Scan, limit int) ([]Note, bool, error) {
+	if scan.cache == nil {
+		entries, err := os.ReadDir(s.Dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			s.cache = nil
+			return nil, true, nil
+		}
+		if err != nil {
+			return nil, true, err
+		}
+		scan.entries = entries
+		scan.cache = make(map[string]cachedNote, len(entries))
+		scan.budget = cacheBudget
+		scan.notes = make([]Note, 0, len(entries))
 	}
-	if err != nil {
-		return nil, err
+	entries := scan.entries
+	count := len(entries)
+	if limit > 0 {
+		count = min(limit, count)
 	}
-	var notes []Note
-	for _, e := range entries {
+	for _, e := range entries[:count] {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), Ext) || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		n, err := s.Read(e.Name())
-		if err != nil {
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		notes = append(notes, n)
+		name := e.Name()
+		stat := info.Sys().(*syscall.Stat_t)
+		entry, ok := s.cache[name]
+		if !ok || entry.info.Size() != info.Size() || !entry.info.ModTime().Equal(info.ModTime()) || !os.SameFile(entry.info, info) || entry.changed != stat.Ctimespec {
+			data, err := os.ReadFile(filepath.Join(s.Dir, name))
+			if err != nil {
+				continue
+			}
+			s.reads++
+			n := Note{Name: name, Text: string(data), Modified: info.ModTime()}.Indexed()
+			entry = cachedNote{n, info, stat.Ctimespec}
+		}
+		if len(entry.note.Text) <= scan.budget {
+			scan.cache[name] = entry
+			scan.budget -= len(entry.note.Text)
+		}
+		scan.notes = append(scan.notes, entry.note)
 	}
-	Sort(notes)
-	return notes, nil
+	scan.entries = entries[count:]
+	if len(scan.entries) > 0 {
+		return nil, false, nil
+	}
+	s.cache = scan.cache
+	Sort(scan.notes)
+	return scan.notes, true, nil
 }
 
 // Sort orders notes the most recently edited first, newer names first
@@ -95,7 +175,43 @@ func (s *Store) Read(name string) (Note, error) {
 
 // Write saves a note's text through a temporary file, so that a reader
 // never sees half of it, and returns its modification time.
-func (s *Store) Write(name, text string) (time.Time, error) {
+func (s *Store) Write(name, text string) (time.Time, error) { return s.write(name, text, false) }
+
+var ErrConflict = errors.New("note changed on disk")
+
+func (s *Store) Check(name, previous string, exists bool) error {
+	path := filepath.Join(s.Dir, name)
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		if exists {
+			return ErrConflict
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !exists || !info.Mode().IsRegular() {
+		return ErrConflict
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if string(data) != previous {
+		return ErrConflict
+	}
+	return nil
+}
+
+func (s *Store) Save(name, text, previous string, exists bool) (time.Time, error) {
+	if err := s.Check(name, previous, exists); err != nil {
+		return time.Time{}, err
+	}
+	return s.write(name, text, !exists)
+}
+
+func (s *Store) write(name, text string, create bool) (time.Time, error) {
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return time.Time{}, err
 	}
@@ -112,7 +228,12 @@ func (s *Store) Write(name, text string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	path := filepath.Join(s.Dir, name)
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if create {
+		err = os.Link(tmp.Name(), path)
+	} else {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
 		return time.Time{}, err
 	}
 	info, err := os.Stat(path)
@@ -124,9 +245,15 @@ func (s *Store) Write(name, text string) (time.Time, error) {
 
 // NewName names a note made now, unlike any name in taken.
 func (s *Store) NewName(taken func(string) bool) string {
+	return s.DraftName(func(name string) bool { return taken(name) || s.exists(name) })
+}
+
+// DraftName uses only the directory snapshot. The first write reserves
+// the actual path with a hard link, even after an external creation.
+func (s *Store) DraftName(taken func(string) bool) string {
 	base := s.now().Format("2006-01-02-150405")
 	name := base + Ext
-	for i := 2; taken(name) || s.exists(name); i++ {
+	for i := 2; taken(name); i++ {
 		name = fmt.Sprintf("%s-%d%s", base, i, Ext)
 	}
 	return name
@@ -142,7 +269,7 @@ func (s *Store) Delete(name string) error {
 	if err := s.trash(filepath.Join(s.Dir, name)); err != nil {
 		return err
 	}
-	s.trashImages(name)
+	s.TrashImages(name)
 	return nil
 }
 
@@ -154,7 +281,7 @@ func (s *Store) Remove(name string) error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	s.trashImages(name)
+	s.TrashImages(name)
 	return nil
 }
 
@@ -241,7 +368,7 @@ func (s *Store) Images(name string) []string {
 
 // trashImages moves a note's images to the Trash, as far as it can: an
 // image left behind is no harm to the note.
-func (s *Store) trashImages(name string) {
+func (s *Store) TrashImages(name string) {
 	for _, path := range s.Images(name) {
 		_ = s.trash(path)
 	}
@@ -255,7 +382,10 @@ func ImageLink(path string) string { return "![](" + path + ")" }
 // reads as [图片].
 func Title(text string) string {
 	for line := range strings.Lines(text) {
-		line = strings.TrimSpace(imageRe.ReplaceAllString(line, imageWord))
+		if strings.Contains(line, "![") {
+			line = imageRe.ReplaceAllString(line, imageWord)
+		}
+		line = strings.TrimSpace(line)
 		line = strings.TrimLeft(line, "#>")
 		line = strings.TrimSpace(line)
 		for _, mark := range []string{"- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "+ "} {
@@ -281,7 +411,10 @@ func Summary(text string) string {
 			continue
 		}
 		if titled {
-			return imageRe.ReplaceAllString(line, imageWord)
+			if strings.Contains(line, "![") {
+				return imageRe.ReplaceAllString(line, imageWord)
+			}
+			return line
 		}
 		titled = Title(line) != ""
 	}
@@ -302,19 +435,56 @@ type Match struct {
 // Search returns the notes whose title or text has query, ignoring case, in
 // the order given; all of them when query is blank.
 func Search(notes []Note, query string) []Match {
+	return SearchContext(context.Background(), notes, query)
+}
+
+func SearchContext(ctx context.Context, notes []Note, query string) []Match {
 	q := strings.ToLower(strings.TrimSpace(query))
-	var out []Match
-	for _, n := range notes {
-		title := n.Title()
-		if q == "" {
-			out = append(out, Match{Note: n})
-			continue
+	if q == "" {
+		out := make([]Match, len(notes))
+		for i, n := range notes {
+			out[i].Note = n
 		}
-		if spans := find(title, q); len(spans) > 0 {
+		return out
+	}
+	var out []Match
+	// Search by a literal, case-invariant anchor when possible. For ASCII
+	// words use the two possible first bytes. These byte filters only skip
+	// impossible candidates, never dictate Unicode match offsets.
+	lead, _ := utf8.DecodeRuneInString(q)
+	literal := unicode.SimpleFold(lead) == lead && lead != utf8.RuneError
+	ascii := lead >= 'a' && lead <= 'z' && lead != 'i' && lead != 'k'
+	exact := literal && strings.IndexFunc(q, func(r rune) bool { return unicode.SimpleFold(r) != r }) < 0
+	for i, n := range notes {
+		if i%32 == 0 && ctx.Err() != nil {
+			return nil
+		}
+		s := n.Text
+		if exact {
+			j := strings.Index(s, q)
+			if j < 0 && !strings.Contains(s, "![") {
+				continue
+			}
+			if j >= 0 {
+				s = s[strings.LastIndexByte(s[:j], '\n')+1:]
+			}
+		} else if ascii && !strings.Contains(s, "![") {
+			if strings.IndexByte(s, byte(lead)) < 0 && strings.IndexByte(s, byte(lead)-32) < 0 {
+				continue
+			}
+		}
+		if spans := find(n.Title(), q); len(spans) > 0 {
 			out = append(out, Match{Note: n, Title: spans})
 			continue
 		}
-		for line := range strings.Lines(n.Text) {
+		if ascii {
+			j := indexWord(s, q)
+			if j < 0 {
+				continue
+			}
+			s = s[strings.LastIndexByte(s[:j], '\n')+1:]
+		}
+		for line := range strings.Lines(s) {
 			line = strings.TrimSpace(line)
 			if spans := find(line, q); len(spans) > 0 {
 				out = append(out, Match{Note: n, Line: line, Spans: spans})
@@ -325,25 +495,65 @@ func Search(notes []Note, query string) []Match {
 	return out
 }
 
-// find returns where q, lower case, is in s, in runes.
-func find(s, q string) [][2]int {
-	rs := []rune(strings.ToLower(s))
-	qs := []rune(q)
-	if len(rs) != len([]rune(s)) {
-		// A rune whose lower case is longer: compare rune by rune.
-		rs = []rune(s)
-		for i, r := range rs {
-			rs[i] = []rune(strings.ToLower(string(r)))[0]
+// indexWord narrows the candidate line without allocating a folded copy.
+func indexWord(s, q string) int {
+	for i := 0; i < len(s); {
+		end := min(i+256, len(s))
+		j := strings.IndexByte(s[i:end], q[0])
+		if j < 0 {
+			j = end - i
 		}
-	}
-	var spans [][2]int
-	for i := 0; i+len(qs) <= len(rs); {
-		if slices.Equal(rs[i:i+len(qs)], qs) {
-			spans = append(spans, [2]int{i, i + len(qs)})
-			i += len(qs)
+		if upper := strings.IndexByte(s[i:i+j], q[0]-32); upper >= 0 {
+			j = upper
+		}
+		i += j
+		if i == end {
 			continue
+		}
+		if i == len(s) {
+			break
+		}
+		matched := true
+		for k := 1; k < len(q); k++ {
+			if i+k >= len(s) {
+				matched = false
+				break
+			}
+			a, b := s[i+k], q[k]
+			if a >= 128 || b >= 128 {
+				return i
+			}
+			if a >= 'A' && a <= 'Z' {
+				a += 32
+			}
+			if a != b {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return i
 		}
 		i++
 	}
-	return spans
+	return -1
+}
+
+func find(s, q string) [][2]int {
+	if q == "" {
+		return nil
+	}
+	lower := strings.ToLower(s)
+	var spans [][2]int
+	at, n := 0, utf8.RuneCountInString(q)
+	for {
+		i := strings.Index(lower, q)
+		if i < 0 {
+			return spans
+		}
+		at += utf8.RuneCountInString(lower[:i])
+		spans = append(spans, [2]int{at, at + n})
+		at += n
+		lower = lower[i+len(q):]
+	}
 }

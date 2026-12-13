@@ -44,7 +44,7 @@
     ["权限", "哪些系统权限还没给"],
     ["语言", "我的语言和外语"],
     ["开机启动", "登录时自动打开"],
-    ["配置模型", "交给 Coding Agent 配置模型服务"],
+    ["配置模型", "打开模型设置"],
   ];
 
   const svg = (body, width = 1.4) =>
@@ -663,9 +663,11 @@
         kind = "commands";
         const all = [
           { key: "/operator", title: "Operator", desc: "用一句话查看或修改 Kami 的设置", op: true },
-          { key: "/theme", title: "主题", desc: "" },
+          { key: "/theme", title: "主题", desc: "实时预览并切换 18 套配色" },
+          { key: "/model", title: "模型设置", desc: "接入或更换模型 · ⌘," },
+          { key: "/permissions", title: "权限", desc: "管理选区与截图权限" },
           ...S.modes.map((m) => ({ key: "/" + m.id, title: m.name, desc: m.desc })),
-          { key: "/note", title: "笔记", desc: "" },
+          { key: "/note", title: "笔记", desc: "随手记下 Markdown 笔记" },
           { key: "/update", title: "检查更新", desc: "" },
         ];
         items = filter(all, src);
@@ -948,6 +950,7 @@
       if (h > S.least && E.menu.hidden) S.least = h;
       const floor = Math.max(S.least, S.hold);
       inner.style.minHeight = floor ? Math.min(floor, cap) + "px" : "";
+      frame();
     }
 
     function followEnd() {
@@ -1055,12 +1058,13 @@
 
     function finish(sess, turn) {
       turn.status = "done";
-      S.hold = 0;
       // Once faded in, the words stay put when the result is shown again.
       setTimeout(() => {
         for (const u of turn.body.querySelectorAll(".u.in")) u.className = "u done";
       }, 400);
       renderFoot(sess);
+      grow();
+      S.hold = 0;
       grow();
       followEnd();
     }
@@ -1978,23 +1982,15 @@
     }, 2400);
   }
 
-  // arch guesses the visitor's Mac: the browser says so in Chromium; in
-  // Safari the graphics name it. Apple silicon when nothing tells.
+  // Renderer names and x86 hints may describe Rosetta.
   async function arch() {
+    const ua = navigator.userAgentData;
+    if (!ua?.getHighEntropyValues || ua.platform !== "macOS") return "";
     try {
-      const ua = navigator.userAgentData;
-      if (ua && ua.getHighEntropyValues) {
-        const { architecture } = await ua.getHighEntropyValues(["architecture"]);
-        if (architecture === "x86") return "amd64";
-        if (architecture === "arm") return "arm64";
-      }
+      const { architecture } = await ua.getHighEntropyValues(["architecture"]);
+      if (architecture === "arm") return "arm64";
     } catch {}
-    try {
-      const gl = document.createElement("canvas").getContext("webgl");
-      const info = gl && gl.getExtension("WEBGL_debug_renderer_info");
-      if (info && /Intel|AMD|Radeon/i.test(gl.getParameter(info.UNMASKED_RENDERER_WEBGL))) return "amd64";
-    } catch {}
-    return "arm64";
+    return "";
   }
 
   // latest asks GitHub for the latest release, once a visit.
@@ -2030,19 +2026,54 @@
     const links = document.querySelectorAll("[data-download]");
     if (!links.length) return;
     const [rel, chip] = await Promise.all([latest(), arch()]);
-    const dmg = rel && rel.assets.find((a) => a.name.endsWith(`.${chip}.dmg`));
-    if (!dmg) return;
-    for (const a of links) {
+    if (!rel || !Array.isArray(rel.assets)) return;
+    for (const a of [...links, ...document.querySelectorAll("[data-chip]")]) {
+      const target = a.dataset.chip || chip;
+      if (!target) continue;
+      const dmg = rel.assets.find((item) => item.name.endsWith("." + target + ".dmg"));
+      if (!dmg || !dmg.url.startsWith("https://github.com/Umupa/Kami/releases/download/")) continue;
       a.href = dmg.url;
-      a.title = `${dmg.name} · ${(dmg.size / 1e6).toFixed(1)} MB`;
+      a.title = dmg.name + " · " + (dmg.size / 1e6).toFixed(1) + " MB";
     }
+  }
+
+  function showPromptFallback(button, prompt) {
+    const anchor = button.closest(".get") || button.parentElement;
+    if (!anchor) return;
+    let box = anchor.nextElementSibling;
+    if (!box || !box.classList.contains("agent-fallback")) {
+      box = document.createElement("div");
+      box.className = "agent-fallback";
+      box.innerHTML =
+        '<div class="agent-fallback-head"><span>浏览器限制了剪贴板，请全选并手动复制提示词</span><span class="agent-fallback-actions"><button type="button" data-select>全选</button><button type="button" data-close>收起</button></span></div><textarea class="agent-fallback-text" readonly aria-label="交给 Agent 的安装与配置提示词"></textarea>';
+      anchor.after(box);
+      const ta = box.querySelector("textarea");
+      box.querySelector("[data-select]").addEventListener("click", () => {
+        ta.focus();
+        ta.select();
+      });
+      box.querySelector("[data-close]").addEventListener("click", () => {
+        box.hidden = true;
+      });
+    }
+    const ta = box.querySelector("textarea");
+    ta.value = prompt;
+    box.hidden = false;
+    ta.focus();
+    ta.select();
   }
 
   function getting() {
     for (const b of document.querySelectorAll("[data-agent]")) {
       b.addEventListener("click", async () => {
-        const ok = await copyText(window.KAMI_AGENT_PROMPT || "");
-        copied(b, "已复制，粘贴给 Agent", ok);
+        const prompt = window.KAMI_AGENT_PROMPT || "";
+        const ok = await copyText(prompt);
+        if (ok) {
+          copied(b, "已复制，粘贴给 Agent", true);
+        } else {
+          copied(b, "请从下方手动复制", true);
+          showPromptFallback(b, prompt);
+        }
       });
     }
     for (const b of document.querySelectorAll("[data-copy]")) {
@@ -2163,38 +2194,134 @@
     );
     for (const n of document.querySelectorAll("[data-reveal]")) io.observe(n);
 
-    // The greeting's prompt unfolds and folds, as a long code block does.
-    for (const fold of document.querySelectorAll(".greeting .k-unfold")) {
-      fold.addEventListener("click", () => {
-        const open = fold.closest(".md").querySelector(".k-code.fold").classList.toggle("open");
-        fold.textContent = open ? "收起" : "展开";
+    const tabs = [...document.querySelectorAll(".setup-tabs button")];
+    const examples = document.querySelectorAll(".setup-example");
+    const cta = document.querySelector("[data-setup-cta]");
+    const selectSetupTab = (i) => {
+      tabs.forEach((el, j) => {
+        el.setAttribute("aria-selected", String(i === j));
+        examples[j].hidden = i !== j;
+      });
+      if (cta) {
+        cta.textContent = ["测试并使用 ⏎", "测试并使用 ⏎", "检查本机网关 ⏎", "复制配置提示词 ⏎"][i];
+      }
+    };
+    tabs.forEach((tab, i) => {
+      tab.addEventListener("click", () => selectSetupTab(i));
+      tab.addEventListener("keydown", (e) => {
+        if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+        e.preventDefault();
+        const next = (i + (e.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
+        selectSetupTab(next);
+        tabs[next].focus();
+      });
+    });
+
+    const presets = [...document.querySelectorAll(".setup-presets button")];
+    const optionLinks = document.querySelectorAll("[data-options]");
+    const detailsToggle = document.querySelector("[data-details-toggle]");
+    const customEl = document.querySelector(".setup-custom");
+    const modelEl = document.querySelector("[data-model]");
+    const keyField = document.querySelector("[data-key-field]");
+    const endpointInput = document.querySelector("[data-endpoint-input]");
+    const endpointPreview = document.querySelector("[data-endpoint-preview]");
+    const authPreview = document.querySelector("[data-auth-preview]");
+    const addrBtns = [...document.querySelectorAll("[data-addr-seg] button")];
+    const formatBtns = [...document.querySelectorAll("[data-format-seg] button")];
+    const authBtns = [...document.querySelectorAll("[data-auth-seg] button")];
+
+    const PRESET_DATA = [
+      { model: "deepseek-flash", base: "https://api.deepseek.com/v1", format: "chat", auth: "bearer" },
+      { model: "gpt-5-mini", base: "https://api.openai.com/v1", format: "responses", auth: "bearer" },
+      { model: "填写服务商提供的模型名称", base: "https://api.anthropic.com/v1", format: "messages", auth: "x-api-key" },
+      { model: "填写服务商提供的模型名称", base: "https://openrouter.ai/api/v1", format: "chat", auth: "bearer" },
+      { model: "填写服务商提供的模型名称", base: "https://example.com/v1", format: "chat", auth: "bearer" },
+    ];
+    const FORMAT_PATH = { chat: "/chat/completions", responses: "/responses", messages: "/messages" };
+    const FORMAT_AUTH = { chat: "bearer", responses: "bearer", messages: "x-api-key" };
+    const AUTH_HINT = {
+      bearer: "Authorization: Bearer",
+      "x-api-key": "x-api-key",
+      "api-key": "api-key",
+      none: "无认证头",
+    };
+
+    const demoState = { preset: 0, details: false, addr: "base", format: "chat", auth: "bearer" };
+    const syncSetupDemo = () => {
+      const p = PRESET_DATA[demoState.preset] || PRESET_DATA[0];
+      presets.forEach((el, j) => el.setAttribute("aria-pressed", String(demoState.preset === j)));
+      if (modelEl) modelEl.textContent = p.model;
+      if (customEl) customEl.hidden = !demoState.details;
+      for (const el of optionLinks) el.hidden = demoState.preset === 4;
+      if (detailsToggle) {
+        detailsToggle.textContent = demoState.details ? "⌄ 收起详情" : "› 连接详情";
+        detailsToggle.setAttribute("aria-expanded", String(demoState.details));
+      }
+      addrBtns.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.addr === demoState.addr)));
+      formatBtns.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.format === demoState.format)));
+      authBtns.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.auth === demoState.auth)));
+      const resolved = p.base + (FORMAT_PATH[demoState.format] || "/chat/completions");
+      if (endpointInput) endpointInput.textContent = demoState.addr === "base" ? p.base : resolved;
+      if (endpointPreview) endpointPreview.textContent = resolved;
+      if (authPreview) authPreview.textContent = AUTH_HINT[demoState.auth] || AUTH_HINT.bearer;
+      if (keyField) keyField.hidden = demoState.auth === "none";
+    };
+
+    presets.forEach((preset, i) => preset.addEventListener("click", () => {
+      const p = PRESET_DATA[i] || PRESET_DATA[0];
+      demoState.preset = i;
+      demoState.details = i === 4;
+      demoState.addr = "base";
+      demoState.format = p.format;
+      demoState.auth = p.auth;
+      syncSetupDemo();
+    }));
+    if (detailsToggle) {
+      detailsToggle.addEventListener("click", () => {
+        demoState.details = !demoState.details;
+        syncSetupDemo();
       });
     }
+    addrBtns.forEach((b) => b.addEventListener("click", () => {
+      demoState.addr = b.dataset.addr || "base";
+      syncSetupDemo();
+    }));
+    formatBtns.forEach((b) => b.addEventListener("click", () => {
+      demoState.format = b.dataset.format || "chat";
+      demoState.auth = FORMAT_AUTH[demoState.format] || "bearer";
+      syncSetupDemo();
+    }));
+    authBtns.forEach((b) => b.addEventListener("click", () => {
+      demoState.auth = b.dataset.auth || "bearer";
+      syncSetupDemo();
+    }));
+    syncSetupDemo();
 
-    // The greeting writes itself out the first time it is seen.
-    const greeting = document.querySelector(".greeting .md");
-    if (greeting && !reduced) {
-      const units = unitize(greeting);
-      for (const b of greeting.querySelectorAll(BLOCKS)) b.classList.add("pend");
-      let done = false;
-      watch(
-        greeting,
-        (v) => {
-          if (!v || done) return;
-          done = true;
-          setTimeout(() => reveal(greeting, units, () => false).then(() => units.forEach((u) => (u.className = "u done"))), 350);
-        },
-        0.3,
-      );
-    }
+    const localChoices = [...document.querySelectorAll(".setup-choices .setup-choice")];
+    localChoices.forEach((choice) => choice.addEventListener("click", () => {
+      localChoices.forEach((el) => {
+        const active = el === choice;
+        el.classList.toggle("on", active);
+        el.setAttribute("aria-pressed", String(active));
+      });
+    }));
 
-    // The update screen's choices switch like Kami's.
-    for (const box of document.querySelectorAll(".kami.update .k-modes")) {
-      for (const chip of box.children) {
-        chip.addEventListener("click", () => {
-          for (const c of box.children) c.classList.toggle("on", c === chip);
-        });
-      }
+    const agentToggle = document.querySelector("[data-agent-toggle]");
+    const agentPreview = document.querySelector("[data-agent-preview]");
+    if (agentToggle && agentPreview) {
+      let open = false;
+      agentToggle.addEventListener("click", () => {
+        open = !open;
+        if (open && !agentPreview.textContent) {
+          const full = (window.KAMI_AGENT_PROMPT || "").trim();
+          const modelPart = full.includes("\n---\n\n") ? full.split("\n---\n\n").pop().trim() : full;
+          agentPreview.textContent = modelPart ||
+            "请帮我配置 Kami 模型：先运行 /Applications/Kami.app/Contents/MacOS/Kami check --json 诊断，仅修改 ~/Library/Application Support/Kami/config.json 中的 model 字段。";
+        }
+        agentPreview.hidden = !open;
+        agentToggle.setAttribute("aria-expanded", String(open));
+        agentToggle.textContent = open ? "⌄ 收起" : "› 查看全文";
+      });
     }
   }
 

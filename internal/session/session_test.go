@@ -150,3 +150,13 @@ func TestRetry(t *testing.T) {
 		t.Errorf("Messages() = %v, want %v", got, want)
 	}
 }
+
+func TestLocalGuideNotInMessages(t *testing.T) {
+	s := New(mode.Mode{}, "")
+	s.Last().Local = true
+	s.Last().Reply = "guide"
+	s.FollowUp("action")
+	if got := s.Messages(); len(got) != 1 || got[0].Role != llm.RoleUser || got[0].Content != "action" {
+		t.Fatal(got)
+	}
+}

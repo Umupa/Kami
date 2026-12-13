@@ -80,3 +80,25 @@ func TestTrayTemplateAndActivity(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTrayIconCache(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		want := trayIcon(busy)
+		if n := testing.AllocsPerRun(100, func() {
+			if &trayIcon(busy)[0] != &want[0] {
+				t.Fatal("tray icon was rebuilt")
+			}
+		}); n != 0 {
+			t.Fatalf("tray icon allocations: %v", n)
+		}
+	}
+}
+
+func BenchmarkTrayIcon(b *testing.B) {
+	b.ReportAllocs()
+	busy := false
+	for b.Loop() {
+		trayIcon(busy)
+		busy = !busy
+	}
+}

@@ -16,7 +16,7 @@ func TestThemePersistsWithModelError(t *testing.T) {
 	store.Subscribe(func(s config.Snapshot) {
 		sh.p.post(func() { sh.p.applyConfig(s.Config) })
 	})
-	sh.p.deps.Operator.Apply = func(ops []config.Op) ([]config.Change, error) {
+	sh.p.deps.Operator.Apply = func(_ []byte, ops []config.Op) ([]config.Change, error) {
 		data, err := os.ReadFile(store.Path())
 		if err != nil {
 			return nil, err
@@ -32,6 +32,8 @@ func TestThemePersistsWithModelError(t *testing.T) {
 		return changes, nil
 	}
 	sh.show()
+	sh.p.closeSetup()
+	sh.tt.Frame()
 	for _, theme := range []string{"catppuccin-latte", "gruvbox"} {
 		sh.tt.Click("原文")
 		sh.tt.Type("/theme " + theme)

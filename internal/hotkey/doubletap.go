@@ -8,7 +8,7 @@ import (
 
 // DoubleTapWindow is how quickly a double tap is made, from the first press
 // to the second release.
-const DoubleTapWindow = 300 * time.Millisecond
+const DoubleTapWindow = 450 * time.Millisecond
 
 // DoubleTap recognizes one modifier pressed and released twice, alone: no
 // other key or modifier in between, all within Window.

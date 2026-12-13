@@ -68,10 +68,10 @@ func Resolve(c *config.Config) ([]Mode, error) {
 		if !isBuiltin {
 			m = Mode{ID: e.ID, Input: config.InputMaterial, Output: config.OutputMarkdown}
 			path := fmt.Sprintf("modes[%d]", i)
-			if e.Name == "" {
+			if strings.TrimSpace(e.Name) == "" {
 				problems = append(problems, config.Problem{Path: path + ".name", Message: "自定义模式必须写名字"})
 			}
-			if e.Prompt == "" {
+			if strings.TrimSpace(e.Prompt) == "" {
 				problems = append(problems, config.Problem{Path: path + ".prompt", Message: "自定义模式必须写提示词"})
 			}
 		}

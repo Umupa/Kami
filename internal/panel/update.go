@@ -2,7 +2,6 @@ package panel
 
 import (
 	"fmt"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -31,6 +30,7 @@ const (
 	UpdateLatest
 	UpdateCheckFailed
 	UpdateUnsupported
+	UpdateReadOnly
 )
 
 // checked reports whether s is the outcome of a check rather than a newer
@@ -85,7 +85,7 @@ func (p *Panel) ShowUpdate() {
 // offerUpdate opens the update screen as the panel shows, unless the user
 // is setting Kami up.
 func (p *Panel) offerUpdate() {
-	if p.updating || p.deps.Updates.Offer == nil || p.unconfigured() || p.inSetup || p.welcoming() {
+	if p.updating || p.deps.Updates.Offer == nil || p.unconfigured() || p.setup != nil {
 		return
 	}
 	if _, ok := p.deps.Updates.Offer(); ok {
@@ -97,7 +97,8 @@ func (p *Panel) openUpdate() {
 	if !p.updating {
 		p.leastBeforeUpdate = p.least
 	}
-	p.updating, p.updateIdx, p.focusUpdate = true, 0, true
+	p.updating, p.updateIdx, p.focusUpdate = true, 1, true
+	p.updatePhase = 0
 }
 
 // closeUpdate gives the panel back to the user's session.
@@ -142,7 +143,7 @@ func updateChoices(s UpdateState) []updateChoice {
 		return updateChoice{label, func(p *Panel) {
 			// Confirmed once: the restart follows the download while the
 			// panel stays up (updateView).
-			p.updateConfirmed = true
+			p.updateConfirmed = !p.hasWork()
 			p.deps.Updates.Install()
 		}}
 	}
@@ -161,7 +162,7 @@ func updateChoices(s UpdateState) []updateChoice {
 		return []updateChoice{{"检查中…", func(*Panel) {}}, closing("关闭")}
 	case UpdateCheckFailed:
 		return []updateChoice{{"重试", func(p *Panel) { p.checkUpdate() }}, closing("关闭")}
-	case UpdateLatest, UpdateUnsupported:
+	case UpdateLatest, UpdateUnsupported, UpdateReadOnly:
 		return []updateChoice{closing("好")}
 	}
 	return []updateChoice{install("安装并重启"), later, skip}
@@ -180,11 +181,15 @@ func updateTitle(s UpdateState) (string, string) {
 		return fmt.Sprintf("Kami %s 已是最新版本", s.Current), ""
 	case UpdateCheckFailed:
 		return "检查更新失败", " · 当前 " + s.Current + "，可以重试"
+	case UpdateReadOnly:
+		return "无法写入应用", " · 请移入「应用程序」后重新打开，或检查文件权限"
 	case UpdateUnsupported:
 		return fmt.Sprintf("Kami %s", s.Current), " · 开发版不检查更新"
 	}
 	return fmt.Sprintf("Kami %s 可以安装", s.Version), " · 当前 " + s.Current
 }
+
+var updateIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="5.8"/><path d="M8 5v5.2M5.7 8.2 8 10.5l2.3-2.3"/></svg>`))
 
 // updateView is the panel while it shows a newer version.
 func (p *Panel) updateView(c *ui.Context, pal *design.Palette) {
@@ -195,50 +200,81 @@ func (p *Panel) updateView(c *ui.Context, pal *design.Palette) {
 		return
 	}
 	choices := updateChoices(s)
+	if p.updatePhase != s.Phase {
+		p.updatePhase = s.Phase
+		p.updateIdx = 1
+		if s.Phase == UpdateCheckFailed {
+			p.updateIdx = 0
+		}
+	}
 	p.updateIdx = min(p.updateIdx, len(choices)-1)
 
 	title, rest := updateTitle(s)
-	ui.Row(c.Key("update-title")).Shrink(0).PaddingX(design.SpaceX).PaddingY(design.SpaceSourceY).Children(func() {
-		ui.Text(c, title).FontSize(p.sz.Source).TextColor(pal.Bright)
-		ui.Text(c, rest).FontSize(p.sz.Source).TextColor(pal.Faint)
+	if p.hasWork() && (s.Phase == UpdateAvailable || s.Phase == UpdateReady) {
+		rest = " · 重启将清空临时对话与原文"
+	}
+	headIcon, headBg, headCol := updateIcon, pal.Chosen(), pal.Accent
+	switch s.Phase {
+	case UpdateReady, UpdateLatest:
+		headIcon, headBg, headCol = checkCircleIcon, pal.SuccessFill(), pal.Success()
+	case UpdateFailed, UpdateCheckFailed, UpdateReadOnly:
+		headIcon, headBg, headCol = alertIcon, pal.DangerFill(), pal.DangerText()
+	}
+	ui.Row(c.Key("update-title")).Shrink(0).PaddingX(design.SpaceX).PaddingY(design.SpaceSourceY).Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Box(c).Size(24, 24).Radius(12).Background(headBg).Center().Shrink(0).Children(func() {
+			ui.Icon(c, headIcon).Size(14, 14).TextColor(headCol)
+		})
+		ui.Row(c).AlignItems(ui.Center).Wrap().Children(func() {
+			ui.Text(c, title).FontSize(p.sz.Source).FontWeight(650).TextColor(pal.Bright)
+			if rest != "" {
+				ui.Text(c, rest).FontSize(p.sz.Label).TextColor(pal.Muted)
+			}
+		})
 	})
 
+	if s.Phase == UpdateDownloading && s.Progress >= 0 {
+		pct := float32(max(0, min(1, s.Progress)))
+		ui.Box(c).FillWidth().Padding(0, design.SpaceX, 10, design.SpaceX).Shrink(0).Children(func() {
+			ui.Box(c).FillWidth().Height(4).Radius(2).Background(pal.Well()).Clip().Children(func() {
+				ui.Box(c).Height(4).WidthPercent(pct * 100).Radius(2).Background(pal.Accent)
+			})
+		})
+	}
+
 	if s.checked() {
-		if s.Phase == UpdateChecking {
-			c.After(150 * time.Millisecond)
-		}
 		// The filler keeps the bar at the bottom of a taller panel.
 		p.filler(c)
 	} else {
 		ui.Divider(c).Background(pal.Border)
 		// The notes take the room a filler would, so they never share it.
 		ui.Scroll(c.Key("update-notes")).Grow(1).Shrink(1).MinHeight(0).TrackScroll(&p.updateScroll).Children(func() {
-			ui.Column(c).PaddingX(design.SpaceX).PaddingY(14).Gap(8).Children(func() {
-				ui.Text(c, "更新内容").FontSize(p.sz.Caption).TextColor(pal.Faint)
-				if s.Notes == "" {
-					ui.Text(c, "这个版本没有更新说明。").FontSize(p.sz.Body).TextColor(pal.Muted)
-					return
-				}
-				p.updateMD.Theme = p.md.Theme
-				markdown.View(c, s.Notes, &p.updateMD)
+			ui.Column(c).PaddingX(design.SpaceX).PaddingY(14).Gap(8).FillWidth().Children(func() {
+				ui.Text(c, "更新内容").FontSize(p.sz.Caption).FontWeight(600).TextColor(pal.Faint)
+				ui.Box(c).FillWidth().Background(pal.Card()).Border(1, pal.BorderSoft()).Radius(design.RadiusBlock).Padding(12, 15).Children(func() {
+					if s.Notes == "" {
+						ui.Text(c, "这个版本没有更新说明。").FontSize(p.sz.Body).TextColor(pal.Muted)
+						return
+					}
+					p.updateMD.Theme = p.md.Theme
+					markdown.View(c, s.Notes, &p.updateMD)
+				})
 			})
 		})
 	}
 	ui.Divider(c).Background(pal.Border)
 	p.updateBar(c, pal, choices)
 
-	switch {
-	case s.Phase == UpdateDownloading:
-		c.After(150 * time.Millisecond)
-	case s.Phase == UpdateReady && p.updateConfirmed:
-		// The user asked for the restart and is still here; a reply under
-		// way finishes first.
-		if p.busy() {
-			c.After(200 * time.Millisecond)
-		} else {
-			p.updateConfirmed = false
-			p.deps.Updates.Restart()
-		}
+	if s.Phase == UpdateReady && p.updateConfirmed && !p.busy() {
+		p.updateConfirmed = false
+		p.deps.Updates.Restart()
+	}
+}
+func (p *Panel) hasWork() bool {
+	return len(p.files.jobs) > 0 || len(p.files.failed) > 0 || p.busy() || p.sess != nil || len(p.results) > 0 || p.source != "" || p.follow != "" || p.notes.text != p.notes.saved
+}
+func (p *Panel) UpdateChanged() {
+	if p.win != nil && p.updating {
+		p.win.Invalidate()
 	}
 }
 
@@ -260,38 +296,36 @@ func (p *Panel) updateBar(c *ui.Context, pal *design.Palette, choices []updateCh
 	bar.Children(func() {
 		for i := 1; i < len(choices); i++ {
 			ch := choices[i]
-			chip := ui.Box(c.Key("update-" + ch.label)).PaddingX(8).PaddingY(4).Radius(design.RadiusChip)
+			chip := ui.Box(c.Key("update-" + ch.label)).PaddingX(9).PaddingY(4).Radius(design.RadiusChip).Cursor(ui.CursorPointer)
 			chip.Children(func() {
 				t := ui.Text(c, ch.label).FontSize(p.sz.Label)
 				switch {
 				case i == p.updateIdx:
-					t.TextColor(pal.Accent)
+					t.TextColor(pal.Accent).FontWeight(600)
 				case chip.Hovered():
-					t.TextColor(pal.Text)
+					t.TextColor(pal.Bright)
 				default:
 					t.TextColor(pal.Muted)
 				}
 			})
 			switch {
 			case i == p.updateIdx:
-				chip.Background(pal.Chosen())
+				chip.Background(pal.Chosen()).Border(1, pal.Accent.Alpha(0.32))
 			case chip.Hovered():
-				chip.Background(pal.Hover())
+				chip.Background(pal.Hover()).Border(1, ui.Transparent)
+			default:
+				chip.Border(1, ui.Transparent)
 			}
 			if chip.Clicked() {
 				take(i)
 			}
 		}
 		ui.Spacer(c)
-		// The return glyph marks where Enter goes; it keeps its width while
-		// the keyboard is on a quiet choice so the button does not shift.
-		glyph := pal.AccentText
-		if p.updateIdx != 0 {
-			glyph = glyph.Alpha(0)
-		}
-		run := ui.Row(c.Key("update-" + choices[0].label)).Gap(6).PaddingX(10).PaddingY(4).Radius(design.RadiusChip).Background(pal.Accent)
+		run := ui.Row(c.Key("update-" + choices[0].label)).Gap(6).PaddingX(12).PaddingY(4.5).Radius(design.RadiusChip).Background(pal.Accent).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 		run.Children(func() {
-			ui.Text(c, "⏎").FontSize(p.sz.Label).TextColor(glyph)
+			if p.updateIdx == 0 {
+				ui.Text(c, "⏎").FontSize(p.sz.Label).TextColor(pal.AccentText)
+			}
 			ui.Text(c, choices[0].label).FontSize(p.sz.Label).FontWeight(700).TextColor(pal.AccentText)
 		})
 		if run.Clicked() {

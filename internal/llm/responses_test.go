@@ -126,8 +126,8 @@ func TestResponsesBodyMerge(t *testing.T) {
 	if _, ok := body["instructions"]; ok {
 		t.Errorf("instructions = %v, want it removed by the null body value", body["instructions"])
 	}
-	if got := body["store"]; got != true {
-		t.Errorf("store = %v, want true", got)
+	if got := body["store"]; got != false {
+		t.Errorf("store = %v, want false", got)
 	}
 	metadata, ok := body["metadata"].(map[string]any)
 	if !ok || metadata["user_id"] != "u-1" {
@@ -167,8 +167,8 @@ func TestResponsesIncomplete(t *testing.T) {
 	})
 	model := config.Model{Endpoint: srv.URL, Format: config.FormatResponses, Model: "m"}
 	text, err := streamToString(t, HTTP{Client: srv.Client()}, Request{Model: model})
-	if err != nil {
-		t.Fatalf("Stream: %v", err)
+	if err == nil {
+		t.Fatal("incomplete reply reported as complete")
 	}
 	if text != "cut" {
 		t.Errorf("text = %q, want cut", text)

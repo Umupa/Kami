@@ -17,7 +17,7 @@ type result struct {
 // showResult shows the session of mode id, putting the one shown aside. An
 // operator session the source still asks for stays: it belongs to no mode.
 func (p *Panel) showResult(id string) {
-	if p.sess != nil && (p.greeting() || p.sess.Operator && p.operatorActive() || !p.sess.Operator && p.sess.Mode.ID == id) {
+	if p.sess != nil && (p.sess.Operator && p.operatorActive() || !p.sess.Operator && p.sess.Mode.ID == id) {
 		return
 	}
 	p.park()
@@ -27,6 +27,7 @@ func (p *Panel) showResult(id string) {
 	}
 	delete(p.results, id)
 	p.sess, p.list, p.cancel = r.sess, r.list, r.cancel
+	p.readStream()
 }
 
 // park puts the session shown aside under its mode, leaving none shown. An
@@ -36,7 +37,10 @@ func (p *Panel) park() {
 	if p.sess == nil {
 		return
 	}
-	if p.sess.Operator || p.greeting() {
+	if stream := p.streams[p.sess]; stream != nil {
+		p.sess.Last().Reply = stream.snapshot(false)
+	}
+	if p.sess.Operator {
 		p.stop()
 	} else {
 		p.dropResult(p.sess.Mode.ID)
@@ -66,6 +70,8 @@ func (p *Panel) clearResults() {
 		p.dropResult(id)
 	}
 	p.sess, p.list = nil, newList()
+	p.confirmSession = nil
+	p.setBusy(false)
 }
 
 // busy reports whether any session, shown or put aside, is streaming.

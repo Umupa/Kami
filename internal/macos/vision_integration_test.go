@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,8 +17,38 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestScreenAccessDoesNotLoadCaptureFrameworks(t *testing.T) {
+	screen, vision := loadScreenCaptureKit, loadVision
+	defer func() { loadScreenCaptureKit, loadVision = screen, vision }()
+	var scLoads, visionLoads int
+	loadScreenCaptureKit = func() error { scLoads++; return nil }
+	loadVision = func() error { visionLoads++; return nil }
+	if err := loadScreenAccess(); err != nil {
+		t.Fatal(err)
+	}
+	ScreenAccess()
+	OCRRecognitionLanguages("日本語", "英语")
+	img, err := ImageFromRGBA(image.NewRGBA(image.Rect(0, 0, 8, 8)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Release()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := CaptureDisplay(ctx, 0, 1, 1); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, err := RecognizeTextContext(ctx, img); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	t.Logf("ScreenCaptureKit loads: %d, Vision loads: %d", scLoads, visionLoads)
+	if scLoads != 0 || visionLoads != 0 {
+		t.Fatal("preflight or canceled operation loaded a capture framework")
+	}
+}
+
 func TestCaptureAPIsAvailable(t *testing.T) {
-	if err := loadCapture(); err != nil {
+	if err := loadScreenCaptureKit(); err != nil {
 		t.Fatal(err)
 	}
 	for _, api := range []struct{ class, query, method string }{
@@ -29,6 +60,46 @@ func TestCaptureAPIsAvailable(t *testing.T) {
 		if !objc.Send[bool](class(api.class), sel(api.query), sel(api.method)) {
 			t.Errorf("unavailable API: %s.%s", api.class, api.method)
 		}
+	}
+}
+
+func TestVisionLanguages(t *testing.T) {
+	if err := loadImage(); err != nil {
+		t.Fatal(err)
+	}
+	if err := loadVision(); err != nil {
+		t.Fatal(err)
+	}
+	withPool(func() {
+		req := send(send(send(class("VNRecognizeTextRequest"), "alloc"), "init"), "autorelease")
+		send(req, "setRecognitionLevel:", 0)
+		available := visionLanguages(req)
+		t.Logf("supported languages: %v", available)
+		for _, tag := range []string{"zh-Hans", "en-US"} {
+			if !slices.Contains(available, tag) {
+				t.Errorf("missing default language %q", tag)
+			}
+		}
+	})
+}
+
+func TestWarmupSharesOneImage(t *testing.T) {
+	const count = 8
+	results := make(chan *Image, count)
+	for range count {
+		go func() { results <- warmUpImage() }()
+	}
+	var ref uintptr
+	for range count {
+		img := <-results
+		if img == nil || img.ref == 0 {
+			t.Fatal("warmup image creation failed")
+		}
+		if ref != 0 && ref != img.ref {
+			t.Error("warmup image was redrawn")
+		}
+		ref = img.ref
+		img.Release()
 	}
 }
 
@@ -87,6 +158,28 @@ func TestWarmupRecognizesBothScripts(t *testing.T) {
 	if !strings.Contains(text, "截图翻译") || !strings.Contains(text, "Kami reads") {
 		t.Fatalf("warmup text: %q", text)
 	}
+}
+
+func TestRecognizeTextWithLanguages(t *testing.T) {
+	src := ui.Render(func(c *ui.Context) {
+		c.Root().Background(ui.Hex("#FFFFFF"))
+		ui.Text(c, "日本語の文章を読みます").FontSize(32).TextColor(ui.Hex("#000000")).Margin(20)
+	}, 500, 100, 2)
+	img, err := ImageFromRGBA(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Release()
+	lines, err := RecognizeTextWithLanguages(t.Context(), img, OCRRecognitionLanguages("日本語", "English"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range lines {
+		if strings.Contains(l.Text, "日本語") {
+			return
+		}
+	}
+	t.Fatalf("missing Japanese text: %+v", lines)
 }
 
 // TestWarmupSpeedsUpLaterRecognition guards the reason capture warms on every

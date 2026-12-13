@@ -3,16 +3,17 @@
 package cli
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/Umupa/Kami/internal/config"
-	"github.com/Umupa/Kami/internal/mode"
-
 	"github.com/Umupa/Kami/internal/llm"
+	"github.com/Umupa/Kami/internal/mode"
 )
 
 // Exit codes distinguish invalid configuration from a failed service check.
@@ -26,41 +27,83 @@ const (
 type Env struct {
 	// ConfigDir holds config.json and its schema.
 	ConfigDir string
-	Stdin     io.Reader
-	Stdout    io.Writer
-	Stderr    io.Writer
+	// UserData resolves the directory lazily for commands that need it.
+	UserData func() (string, error)
+	Version  string
+	Stdin    io.Reader
+	Stdout   io.Writer
+	Stderr   io.Writer
 	// Client sends check's requests; nil uses HTTP.
 	Client llm.Client
 }
 
-// commands are the subcommands; Handles reports the first argument of one.
-var commands = map[string]func(env *Env, args []string) int{
-	"help":  runHelp,
-	"check": runCheck,
+var processSerialNumber = regexp.MustCompile(`^-psn_[0-9]+_[0-9]+$`)
+
+func launchDefault(arg string) bool {
+	switch arg {
+	case "-NSDocumentRevisionsDebugMode", "-NSQuitAlwaysKeepsWindows", "-NSDisableAutomaticTermination",
+		"-NSFullScreenMenuItemEverywhere", "-ApplePersistenceIgnoreState", "-AppleLanguages", "-AppleLocale", "-AppleInterfaceStyle":
+		return true
+	}
+	return false
 }
 
-// Handles reports whether a first argument is for the command line rather
-// than the app. Any word is, so that a mistyped command fails instead of
-// launching the app; flags are left to the app, which macOS may pass some to,
-// such as -psn_….
+// Handles excludes only recognized macOS launch arguments.
 func Handles(arg string) bool {
-	return !strings.HasPrefix(arg, "-") || arg == "-h" || arg == "--help"
+	return arg != "--args" && !processSerialNumber.MatchString(arg) && !launchDefault(arg)
+}
+
+// CommandArgs skips launch arguments only before the command. A system
+// argument must never hide a subsequent command or unknown option.
+func CommandArgs(args []string) []string {
+	for len(args) > 0 && !Handles(args[0]) {
+		arg := args[0]
+		args = args[1:]
+		if launchDefault(arg) && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+			switch args[0] {
+			case "check", "help", "version":
+				return args
+			}
+			args = args[1:]
+		}
+	}
+	return args
+}
+
+func (env *Env) configDir() (string, error) {
+	if env.UserData != nil {
+		return env.UserData()
+	}
+	return env.ConfigDir, nil
 }
 
 // Run runs the subcommand args[0] and returns the exit code.
 func Run(env *Env, args []string) int {
 	if len(args) == 0 {
-		return runHelp(env, nil)
+		return runHelp(env)
 	}
-	cmd, ok := commands[args[0]]
-	if !ok {
-		if args[0] == "-h" || args[0] == "--help" {
-			return runHelp(env, nil)
+	switch args[0] {
+	case "check":
+		return runCheck(env, args[1:])
+	case "help", "-h", "--help":
+		if len(args) == 1 {
+			return runHelp(env)
 		}
-		fmt.Fprintf(env.Stderr, "不认识的命令：%s\n", args[0])
+	case "version", "-v", "-V", "--version":
+		if len(args) == 1 {
+			fmt.Fprintln(env.Stdout, "Kami", env.Version)
+			return ExitOK
+		}
+	default:
+		kind := "命令"
+		if strings.HasPrefix(args[0], "-") {
+			kind = "选项"
+		}
+		fmt.Fprintf(env.Stderr, "不认识的%s：%s\n用法：Kami help | version | check [--verbose] [--json]\n", kind, args[0])
 		return ExitUsage
 	}
-	return cmd(env, args[1:])
+	fmt.Fprintf(env.Stderr, "多余的参数：%s\n用法：Kami %s\n", args[1], args[0])
+	return ExitUsage
 }
 
 const usage = `用法：Kami <命令> [参数]
@@ -69,20 +112,33 @@ const usage = `用法：Kami <命令> [参数]
 字段说明见同目录的 config.schema.json。
 
 命令：
-  help                         显示本帮助
+  help, -h, --help             显示本帮助
+  version, -v, -V, --version   显示版本
   check [--verbose] [--json]   校验配置，并向模型发一个小请求
 
 配置目录：%s
 `
 
-func runHelp(env *Env, _ []string) int {
-	fmt.Fprintf(env.Stdout, usage, env.ConfigDir)
+func runHelp(env *Env) int {
+	dir, err := env.configDir()
+	if err != nil {
+		fmt.Fprintln(env.Stderr, "找不到配置目录：", err)
+		return 1
+	}
+	fmt.Fprintf(env.Stdout, usage, dir)
 	return ExitOK
 }
 
 // readConfig reads and validates config.json as the app does.
 func readConfig(env *Env) (*config.Config, error) {
-	path := filepath.Join(env.ConfigDir, config.FileName)
+	dir, err := env.configDir()
+	if err != nil {
+		return nil, fmt.Errorf("找不到配置目录：%w", err)
+	}
+	if err := config.Prepare(dir); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dir, config.FileName)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("读不了配置文件 %s：%w", path, err)
@@ -92,7 +148,10 @@ func readConfig(env *Env) (*config.Config, error) {
 		err = mode.Check(cfg)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("配置文件 %s 有问题：\n%w", path, err)
+		// Field names in validation errors can themselves contain credentials.
+		var partial struct{ Model config.Model }
+		_ = json.Unmarshal(data, &partial)
+		return nil, fmt.Errorf("配置文件 %s 有问题：\n%s", path, llm.Redact(err.Error(), partial.Model))
 	}
 	return cfg, nil
 }

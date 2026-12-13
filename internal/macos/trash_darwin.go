@@ -11,6 +11,12 @@ import (
 // file provider such as iCloud Drive.
 const trashTimeout = 3 * time.Second
 
+// PendingTrash retains ownership of a file whose provider has not
+// replied yet. A caller must not recreate that path until Done receives.
+type PendingTrash struct{ Done <-chan bool }
+
+func (*PendingTrash) Error() string { return "macos: still waiting for the Trash" }
+
 // Trash moves a file to the Trash, where the user can get it back.
 func Trash(path string) error {
 	if err := openFrameworks(); err != nil {
@@ -29,6 +35,6 @@ func Trash(path string) error {
 		}
 		return nil
 	case <-time.After(trashTimeout):
-		return errors.New("macos: moving to the Trash timed out")
+		return &PendingTrash{Done: done}
 	}
 }

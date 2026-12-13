@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Umupa/Kami/internal/macos"
@@ -268,7 +269,7 @@ func TestReadPasswordField(t *testing.T) {
 
 func TestReadSelectedText(t *testing.T) {
 	f := &fakeSystem{
-		focused:  macos.Focused{Selected: "  hello  ", HasSelection: true, SelectedLength: 7},
+		focused:  macos.Focused{Selected: "  hello  ", HasSelection: true, SelectedLength: -1},
 		copyMode: copyImmediately,
 		copyText: "not copied",
 	}
@@ -576,6 +577,35 @@ func TestReadAsyncCopy(t *testing.T) {
 			if got := f.String(); got != "original" {
 				t.Fatalf("clipboard = %q, want original", got)
 			}
+		})
+	}
+}
+
+func TestDefaultCopyDeadlineAndLateRestore(t *testing.T) {
+	for _, tt := range []struct {
+		delay time.Duration
+		want  string
+	}{
+		{490 * time.Millisecond, "selected"},
+		{510 * time.Millisecond, ""},
+	} {
+		t.Run(tt.delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				original := sampleSnapshot()
+				f := &fakeSystem{contents: cloneSnapshot(original), copyMode: copyAfterDelay, copyDelay: tt.delay, copyText: "selected"}
+				r := Reader{Sys: f}
+				start := time.Now()
+				if got := r.Read(context.Background()); got != tt.want {
+					t.Fatalf("Read() = %q, want %q", got, tt.want)
+				}
+				if elapsed := time.Since(start); elapsed > 500*time.Millisecond || tt.want == "" && elapsed != 500*time.Millisecond {
+					t.Fatalf("unexpected copy wait: %v", elapsed)
+				}
+				calls := waitForRestores(t, f, 1)
+				if len(calls) != 1 || !calls[0].transient || !reflect.DeepEqual(calls[0].snapshot, original) {
+					t.Fatal("copy did not restore the full clipboard once")
+				}
+			})
 		})
 	}
 }

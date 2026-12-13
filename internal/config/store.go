@@ -25,7 +25,7 @@ type Store struct {
 	path  string
 	check func(*Config) error
 
-	// reload serializes Reload, so subscribers see snapshots in order.
+	// reload guards disk access. Callbacks may reenter the store.
 	reload sync.Mutex
 
 	mu   sync.Mutex
@@ -78,13 +78,13 @@ func (s *Store) Subscribe(fn func(Snapshot)) (cancel func()) {
 // Subscribers are told only when the snapshot changed.
 func (s *Store) Reload() Snapshot {
 	s.reload.Lock()
-	defer s.reload.Unlock()
 
 	data, err := os.ReadFile(s.path)
 	s.mu.Lock()
 	if err == nil && s.read && bytes.Equal(data, s.raw) {
 		snap := s.snap
 		s.mu.Unlock()
+		s.reload.Unlock()
 		return snap
 	}
 	s.mu.Unlock()
@@ -123,6 +123,7 @@ func (s *Store) Reload() Snapshot {
 		subs = append(subs, fn)
 	}
 	s.mu.Unlock()
+	s.reload.Unlock()
 
 	if changed {
 		for _, fn := range subs {

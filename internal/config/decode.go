@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // Problem is one thing wrong with config.json. Path is a JSON path such as
@@ -43,18 +45,24 @@ func (e *Error) Error() string {
 // Decode parses and validates config.json. On failure the error is an *Error
 // naming every problem it found.
 func Decode(data []byte) (*Config, error) {
+	if err := checkEncoding(data); err != nil {
+		return nil, err
+	}
 	var raw any
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, &Error{Problems: []Problem{{Message: syntaxMessage(data, err)}}}
 	}
-	if _, ok := raw.(map[string]any); !ok {
+	obj, ok := raw.(map[string]any)
+	if !ok {
 		return nil, &Error{Problems: []Problem{{Message: "配置文件必须是一个 JSON 对象"}}}
 	}
 	var problems []Problem
-	unknownFields(raw, reflect.TypeFor[Config](), "", &problems)
+	checkFields(raw, reflect.TypeFor[Config](), "", &problems)
 
 	var c Config
-	if err := json.Unmarshal(data, &c); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&c); err != nil {
 		var te *json.UnmarshalTypeError
 		if errors.As(err, &te) {
 			problems = append(problems, Problem{Path: te.Field, Message: fmt.Sprintf("类型不对，应为 %s", typeName(te.Type))})
@@ -63,7 +71,7 @@ func Decode(data []byte) (*Config, error) {
 		}
 		return nil, &Error{Problems: problems}
 	}
-	problems = append(problems, c.validate()...)
+	problems = append(problems, c.validate(obj)...)
 	if len(problems) > 0 {
 		return nil, &Error{Problems: problems}
 	}
@@ -74,6 +82,9 @@ func Decode(data []byte) (*Config, error) {
 // decodeSettings validates settings independently of model service fields.
 // Legacy model fields remain errors in Decode, but cannot block local settings.
 func decodeSettings(data []byte) (*Config, error) {
+	if err := checkEncoding(data); err != nil {
+		return nil, err
+	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return nil, &Error{Problems: []Problem{{Message: syntaxMessage(data, err)}}}
@@ -97,6 +108,29 @@ func modelField(key string) bool {
 	return key == "model" || key == "models" || key == "defaultModel"
 }
 
+// encoding/json silently replaces malformed bytes inside strings.
+func checkEncoding(data []byte) error {
+	if !utf8.Valid(data) {
+		for i := 0; i < len(data); {
+			r, size := utf8.DecodeRune(data[i:])
+			if r == utf8.RuneError && size == 1 {
+				return &Error{Problems: []Problem{{Message: position(data[:i]) + "含有无效的 UTF-8 字节"}}}
+			}
+			i += size
+		}
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return &Error{Problems: []Problem{{Message: "配置文件为空"}}}
+	}
+	return nil
+}
+
+func position(before []byte) string {
+	line := bytes.Count(before, []byte("\n")) + 1
+	col := utf8.RuneCount(before[bytes.LastIndexByte(before, '\n')+1:]) + 1
+	return fmt.Sprintf("第 %d 行第 %d 列", line, col)
+}
+
 // syntaxMessage locates a JSON syntax error by line and column, which agents
 // and editors find faster than a byte offset.
 func syntaxMessage(data []byte, err error) string {
@@ -104,10 +138,11 @@ func syntaxMessage(data []byte, err error) string {
 	if !errors.As(err, &se) {
 		return "不是合法的 JSON：" + err.Error()
 	}
-	before := data[:min(int(se.Offset), len(data))]
-	line := bytes.Count(before, []byte("\n")) + 1
-	col := len([]rune(string(before[bytes.LastIndexByte(before, '\n')+1:])))
-	return fmt.Sprintf("第 %d 行第 %d 列不是合法的 JSON：%s", line, col, se.Error())
+	if se.Error() == "unexpected end of JSON input" {
+		return position(data) + "缺少内容，JSON 不完整"
+	}
+	before := data[:max(0, min(int(se.Offset)-1, len(data)))]
+	return position(before) + "不是合法的 JSON：" + se.Error()
 }
 
 func typeName(t reflect.Type) string {
@@ -116,7 +151,7 @@ func typeName(t reflect.Type) string {
 		return "字符串"
 	case reflect.Bool:
 		return "true 或 false"
-	case reflect.Int, reflect.Int64, reflect.Float64:
+	case reflect.Int, reflect.Int64, reflect.Float32, reflect.Float64:
 		return "数字"
 	case reflect.Slice:
 		return "数组"
@@ -126,13 +161,17 @@ func typeName(t reflect.Type) string {
 	return t.String()
 }
 
-// unknownFields reports keys of v that t has no field for, by their full
-// path, so that a misspelled field is not silently ignored. Free-form maps
-// (headers, body) accept any key.
-func unknownFields(v any, t reflect.Type, path string, out *[]Problem) {
+// checkFields catches unknown keys and explicit nulls before decoding loses
+// the distinction between null and an omitted field. Only the contents of
+// model.body are arbitrary JSON, including null for key removal.
+func checkFields(v any, t reflect.Type, path string, out *[]Problem) {
+	if v == nil {
+		*out = append(*out, Problem{Path: path, Message: "不能为 null"})
+		return
+	}
 	switch t.Kind() {
 	case reflect.Pointer:
-		unknownFields(v, t.Elem(), path, out)
+		checkFields(v, t.Elem(), path, out)
 	case reflect.Struct:
 		obj, ok := v.(map[string]any)
 		if !ok {
@@ -145,18 +184,24 @@ func unknownFields(v any, t reflect.Type, path string, out *[]Problem) {
 				fields[name] = f.Type
 			}
 		}
-		keys := make([]string, 0, len(obj))
-		for k := range obj {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
+		for _, k := range slices.Sorted(maps.Keys(obj)) {
 			ft, ok := fields[k]
 			if !ok {
 				*out = append(*out, Problem{Path: joinPath(path, k), Message: "未知字段"})
 				continue
 			}
-			unknownFields(obj[k], ft, joinPath(path, k), out)
+			if t == reflect.TypeFor[Mode]() && (k == "name" || k == "prompt") && obj[k] == "" {
+				*out = append(*out, Problem{Path: joinPath(path, k), Message: "不能为空"})
+			}
+			checkFields(obj[k], ft, joinPath(path, k), out)
+		}
+	case reflect.Map:
+		if path == "model.body" {
+			return
+		}
+		obj, _ := v.(map[string]any)
+		for _, k := range slices.Sorted(maps.Keys(obj)) {
+			checkFields(obj[k], t.Elem(), joinPath(path, k), out)
 		}
 	case reflect.Slice:
 		arr, ok := v.([]any)
@@ -164,7 +209,7 @@ func unknownFields(v any, t reflect.Type, path string, out *[]Problem) {
 			return
 		}
 		for i, e := range arr {
-			unknownFields(e, t.Elem(), fmt.Sprintf("%s[%d]", path, i), out)
+			checkFields(e, t.Elem(), fmt.Sprintf("%s[%d]", path, i), out)
 		}
 	}
 }
@@ -181,7 +226,7 @@ var colorPattern = regexp.MustCompile(`^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$`)
 var idPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 // validate checks what JSON types alone cannot, before defaults are applied.
-func (c *Config) validate() []Problem {
+func (c *Config) validate(raw map[string]any) []Problem {
 	var ps []Problem
 	add := func(path, format string, args ...any) {
 		ps = append(ps, Problem{Path: path, Message: fmt.Sprintf(format, args...)})
@@ -191,9 +236,19 @@ func (c *Config) validate() []Problem {
 		add("version", "必须是 %d", Version)
 	}
 
+	for _, field := range []string{"myLanguage", "foreignLanguage", "theme", "background", "font", "notesDir"} {
+		if value, ok := raw[field].(string); ok && strings.TrimSpace(value) == "" {
+			add(field, "不能为空")
+		}
+	}
+
 	if m := c.Model; m != nil {
 		const p = "model"
-		if u, err := url.Parse(m.Endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		m.APIKey = strings.TrimSpace(m.APIKey)
+		if strings.IndexFunc(m.APIKey, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+			add(p+".apiKey", "密钥中不能包含换行符或控制字符")
+		}
+		if u, err := url.Parse(m.Endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 			add(p+".endpoint", "必须是完整的 http(s) 地址")
 		}
 		switch m.Format {
@@ -201,7 +256,7 @@ func (c *Config) validate() []Problem {
 		default:
 			add(p+".format", "必须是 chat-completions、responses 或 anthropic-messages")
 		}
-		if m.Model == "" {
+		if strings.TrimSpace(m.Model) == "" {
 			add(p+".model", "不能为空")
 		}
 		switch m.Auth {
@@ -251,9 +306,9 @@ func (c *Config) validate() []Problem {
 		add("theme", "必须是 %s 之一，或 themes 里某个主题的 id", strings.Join(Themes, "、"))
 	}
 	if c.Font != "" && !slices.Contains(Fonts, c.Font) {
-		add("font", "仅支持 caskaydia（应用内置的 CaskaydiaCove Nerd Font）")
+		add("font", "仅支持 caskaydia（兼容值，实际使用系统字体）")
 	}
-	if c.FontSize != 0 && (c.FontSize < MinFontSize || c.FontSize > MaxFontSize) {
+	if size, ok := raw["fontSize"].(float64); ok && (size < MinFontSize || size > MaxFontSize) {
 		add("fontSize", "必须在 %d 到 %d 之间", MinFontSize, MaxFontSize)
 	}
 	if c.Background != "" && !slices.Contains(Backgrounds, c.Background) {

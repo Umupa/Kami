@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/url"
 	"strconv"
+	"time"
 
 	"github.com/Umupa/Kami/internal/config"
 	"github.com/Umupa/Kami/internal/llm"
@@ -17,6 +18,8 @@ type connection struct {
 	// model is the model the rest is about.
 	model *config.Model
 	known bool
+	reply string
+	took  time.Duration
 	// err is how the last check or request failed; nil when it was answered.
 	err error
 }
@@ -77,6 +80,12 @@ func failure(err error) (string, macos.Tint) {
 		return "请求失败", macos.TintRed
 	}
 	switch le.Kind {
+	case llm.KindLocal:
+		return "本机服务未运行", macos.TintOrange
+	case llm.KindProxy:
+		return "代理不可用", macos.TintOrange
+	case llm.KindService:
+		return "服务暂不可用", macos.TintOrange
 	case llm.KindTimeout:
 		return "响应超时", macos.TintOrange
 	case llm.KindLimited:

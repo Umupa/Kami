@@ -96,14 +96,18 @@ func (c *Capturer) view(ctx *ui.Context) {
 	})
 	// The label never consumes a press; its entire area belongs to the canvas.
 	fill, text, border, shadow := design.CaptureHint(ctx.Theme().Dark)
-	label := captureHint
-	tw, th := ctx.MeasureText(0, ui.Span{Text: label, Size: design.CaptureHintSize})
-	hw, hh := tw+32, max(float32(design.CaptureHintHeight), th+16)
+	// The picker is recreated per display. Only its position changes between frames.
+	if c.hint.W == 0 {
+		tw, th := ctx.MeasureText(0, ui.Span{Text: captureHint, Size: design.CaptureHintSize})
+		c.hint.W, c.hint.H = tw+32, max(float32(design.CaptureHintHeight), th+16)
+		c.hintTextHeight = th
+	}
+	hw, hh, th := c.hint.W, c.hint.H, c.hintTextHeight
 	y := float32(c.display.WorkArea.Y-c.display.Bounds.Y) + float32(math.Floor(float64(c.display.WorkArea.Height)*design.PanelTopRatio))
 	if c.display.WorkArea.Height == 0 {
 		y = h * design.PanelTopRatio
 	}
-	c.hint = ui.Rect{X: (w - hw) / 2, Y: y, W: hw, H: hh}
+	c.hint.X, c.hint.Y = (w-hw)/2, y
 	target := float32(1)
 	if sel.dragging && intersects(s, c.hint) {
 		target = 0
@@ -115,7 +119,7 @@ func (c *Capturer) view(ctx *ui.Context) {
 		}
 		p.Fill(r, fill, hh/2)
 		p.Stroke(r, border, hh/2, 1)
-		p.Text(r.X+16, r.Y+(r.H-th)/2, label, design.CaptureHintSize, text)
+		p.Text(r.X+16, r.Y+(r.H-th)/2, captureHint, design.CaptureHintSize, text)
 	})
 }
 

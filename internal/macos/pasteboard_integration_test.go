@@ -63,3 +63,21 @@ func TestReadOnlyQueries(t *testing.T) {
 		t.Logf("focused role %q, has selection %v, err %v", f.Role, f.HasSelection, err)
 	}
 }
+
+func TestRawPrivateImageVersion(t *testing.T) {
+	p, err := NewPrivatePasteboard()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	data := []byte{1, 2, 3, 4}
+	count := p.Restore(Snapshot{{Types: []string{"public.png"}, Data: [][]byte{data}}}, false)
+	raw, err := p.RawImage(count)
+	if err != nil || !bytes.Equal(raw, data) {
+		t.Fatal(err)
+	}
+	p.WriteString("changed")
+	if _, err := p.RawImage(count); err == nil {
+		t.Fatal("accepted a different paste")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -17,12 +18,11 @@ import (
 
 	"github.com/Umupa/Kami/internal/capture"
 	"github.com/Umupa/Kami/internal/config"
-	"github.com/Umupa/Kami/internal/design"
+
 	"github.com/Umupa/Kami/internal/hotkey"
 	"github.com/Umupa/Kami/internal/llm"
 	"github.com/Umupa/Kami/internal/macos"
 	"github.com/Umupa/Kami/internal/mode"
-	"github.com/Umupa/Kami/internal/operator"
 	"github.com/Umupa/Kami/internal/panel"
 	"github.com/Umupa/Kami/internal/selection"
 )
@@ -30,25 +30,24 @@ import (
 // app is the running application. Menu and tray methods are safe from any
 // goroutine; everything else is set up before the event loop starts.
 type app struct {
-	log       *slog.Logger
-	configDir string
-	store     *config.Store
-	tray      *mygo.Tray
-	menu      *mygo.Menu
-	panel     *panel.Panel
-	hotkeys   *hotkey.Manager
+	registered   config.Shortcuts
+	hasShortcuts bool
+	log          *slog.Logger
+	configDir    string
+	store        *config.Store
+	tray         *mygo.Tray
+	menu         *mygo.Menu
+	panel        *panel.Panel
+	hotkeys      *hotkey.Manager
 	// doubleTaps are the shortcuts that are double taps, each with its
 	// action. Main thread only.
-	doubleTaps []doubleTap
-	tapping    bool
-	clipboard  *macos.Pasteboard
-	capturer   *capture.Capturer
-	// asked holds the permissions asked for in this run: macOS prompts once,
-	// so the next ask opens System Settings. mayAskListen is set when
-	// Input Monitoring may be asked for unprompted, at a launch with a
-	// model; a first run asks for it in the panel's permission step.
-	asked        map[string]bool
-	mayAskListen bool
+	doubleTaps  []doubleTap
+	tapping     bool
+	clipboard   *macos.Pasteboard
+	capturer    *capture.Capturer
+	asked       map[string]bool
+	tested      panel.Connection
+	undoVersion []byte
 	// screenAtLaunch is whether Screen Recording was granted at launch: a
 	// grant after takes effect from the next.
 	screenAtLaunch   bool
@@ -61,9 +60,10 @@ type app struct {
 	// thread only.
 	statusIcon, brokenIcon, updateIcon *macos.StatusMenuItem
 	// updates is what Kami knows of a newer version of itself.
-	updates *updates
-	conn    connection
-	checks  int
+	updates          *updates
+	conn             connection
+	checks, requests int
+	cancelCheck      context.CancelFunc
 	// Dock starts hidden. Only actual setting changes update the native policy.
 	dockVisible         bool
 	setActivationPolicy func(mygo.ActivationPolicy)
@@ -79,10 +79,6 @@ func Run() error {
 	// The app is written in Simplified Chinese only, so MyGo's own controls
 	// and menu items speak it too.
 	mygo.App.SetLanguages("zh-Hans")
-
-	if err := design.LoadFont(); err != nil {
-		return err
-	}
 
 	dataDir, err := mygo.App.Path(mygo.PathUserData)
 	if err != nil {
@@ -132,7 +128,7 @@ func (a *app) ready(ctx context.Context) {
 		Demo: mygo.IsDev() && os.Getenv("KAMI_DEMO") == "1",
 		Operator: panel.Operator{
 			State: a.operatorState,
-			Apply: a.applyOps,
+			Apply: a.applyVersion,
 			Undo:  a.undoOps,
 			Run:   a.runAction,
 		},
@@ -142,18 +138,23 @@ func (a *app) ready(ctx context.Context) {
 			return c.Notes(a.configDir, home)
 		},
 		Trash:             macos.Trash,
-		OnOutcome:         func(err error) { a.requestEnded(err) },
+		BeginRequest:      a.beginRequest,
+		Tested:            a.testedModel,
+		Asked:             func(id string) bool { return a.asked[id] },
+		RevealConfig:      mygo.Shell.ShowItemInFolder,
+		InstallHint:       installHint(),
 		Permissions:       a.permissionStates,
 		RequestPermission: a.requestPermission,
 		Relaunch:          mygo.App.Relaunch,
-		OnSetup:           func(pending bool) { macos.SetDefaultBool(setupPending, pending) },
+		OnDismiss:         func() { macos.SetDefaultBool("setupDismissed", true) },
+		Dismissed:         macos.DefaultBool("setupDismissed"),
 		Updates: panel.Updates{
 			Offer:   a.updates.Offer,
 			State:   a.updates.State,
 			Install: a.updates.Install,
 			Later:   a.updates.Later,
 			Skip:    a.updates.Skip,
-			Restart: mygo.App.Relaunch,
+			Restart: func() { a.panel.Relaunch() },
 			Check:   a.updates.Check,
 			Version: mygo.App.Version(),
 		},
@@ -167,7 +168,7 @@ func (a *app) ready(ctx context.Context) {
 	a.capturer = capture.New(a.log, a.captured)
 	a.screenAtLaunch = macos.ScreenAccess()
 	a.log.Info("screen recording access", "allowed", a.screenAtLaunch)
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { a.capturer.Close() })
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { a.cancelProbe(); a.capturer.Close() })
 
 	// The menu keeps entry points and the local Dock preference.
 	const agentLabel, checkLabel, restartLabel = "复制提示词", "检查更新…", "重新启动 Kami"
@@ -201,8 +202,8 @@ func (a *app) ready(ctx context.Context) {
 		}
 	}
 	a.menu = mygo.NewMenu([]*mygo.MenuItem{
-		{ID: "status", Label: statusTitle, Click: func(*mygo.MenuItem, *mygo.Window) { a.showPanel() }},
-		{ID: "broken", Label: brokenTitle, Hidden: true, Click: func(*mygo.MenuItem, *mygo.Window) { a.showPanel() }},
+		{ID: "status", Label: statusTitle, Click: func(*mygo.MenuItem, *mygo.Window) { a.panel.OpenModel(); a.showPanel() }},
+		{ID: "broken", Label: brokenTitle, Hidden: true, Click: func(*mygo.MenuItem, *mygo.Window) { a.panel.OpenModel(); a.showPanel() }},
 		{ID: "update", Label: updateTitle, Hidden: true, Click: func(*mygo.MenuItem, *mygo.Window) {
 			a.panel.ShowUpdate()
 			a.showPanel()
@@ -211,7 +212,20 @@ func (a *app) ready(ctx context.Context) {
 		{ID: "show", Label: "显示面板", Click: func(*mygo.MenuItem, *mygo.Window) { a.showPanel() }},
 		{ID: "capture", Label: "截图识别", Click: func(*mygo.MenuItem, *mygo.Window) { a.startCapture() }},
 		mygo.Separator(),
-		a.dockMenuItem(),
+		{ID: "recheck", Label: "重新检查连接", Click: func(*mygo.MenuItem, *mygo.Window) {
+			if m := a.store.Snapshot().Config.Model; m != nil {
+				a.check(*m)
+				a.showStatus()
+			} else {
+				a.panel.OpenModel()
+				a.showPanel()
+			}
+		}},
+		{Label: "模型设置…", Click: func(*mygo.MenuItem, *mygo.Window) { a.panel.OpenModel(); a.showPanel() }},
+		{ID: "permissions", Label: "权限…", Click: func(*mygo.MenuItem, *mygo.Window) { a.panel.OpenPermissions(); a.showPanel() }},
+		{Label: "打开配置文件…", Click: func(*mygo.MenuItem, *mygo.Window) { _ = mygo.Shell.OpenPath(a.store.Path()) }},
+		{ID: "conflict", Hidden: true, Label: "快捷键冲突", Click: func(*mygo.MenuItem, *mygo.Window) { _ = mygo.Shell.OpenPath(a.store.Path()) }},
+		a.loginMenuItem(), a.dockMenuItem(),
 		// The agent can look into Kami at any time, not only on a first run.
 		{Label: agentLabel, Click: func(*mygo.MenuItem, *mygo.Window) { mygo.Clipboard.WriteText(a.agentPrompt()) }},
 		mygo.Separator(),
@@ -222,7 +236,7 @@ func (a *app) ready(ctx context.Context) {
 			a.panel.ShowUpdate()
 			a.showPanel()
 		}},
-		{Label: restartLabel, Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Relaunch() }},
+		{Label: restartLabel, Click: func(*mygo.MenuItem, *mygo.Window) { a.panel.Relaunch() }},
 		{Label: "退出 Kami", Role: mygo.RoleQuit},
 	})
 	tray, err := mygo.NewTray(mygo.TrayOptions{
@@ -238,17 +252,22 @@ func (a *app) ready(ctx context.Context) {
 		return
 	}
 	a.tray = tray
-	first := a.store.Snapshot().Config.Model == nil
+	initial := a.store.Snapshot()
+	first := initial.Config.Model == nil
 	// A first run asks for nothing before the user has seen the app.
-	a.mayAskListen = !first
-	a.showSnapshot(a.store.Snapshot())
-	a.applyShortcuts(a.store.Snapshot().Config)
-	a.applyLaunchAtLogin(a.store.Snapshot().Config)
-	a.applyDock(a.store.Snapshot().Config)
+
+	a.showSnapshot(initial)
+	a.capturer.SetLanguages(initial.Config.MyLanguage, initial.Config.ForeignLanguage)
+	a.applyShortcuts(initial.Config)
+	a.applyLaunchAtLogin(initial.Config)
+	a.applyDock(initial.Config)
 	a.store.Subscribe(func(s config.Snapshot) {
 		a.logSnapshot(s)
 		mygo.RunOnMain(func() {
+			s := a.store.Snapshot()
+			a.panel.ApplyConfig(s.Config)
 			a.showSnapshot(s)
+			a.capturer.SetLanguages(s.Config.MyLanguage, s.Config.ForeignLanguage)
 			a.applyShortcuts(s.Config)
 			a.applyLaunchAtLogin(s.Config)
 			a.applyDock(s.Config)
@@ -256,25 +275,35 @@ func (a *app) ready(ctx context.Context) {
 	})
 	go a.watchConfig(ctx)
 	go a.updates.run(ctx)
-	switch {
-	case first:
-		// Without a model the app has one thing to show: how to get one.
-		a.showPanel()
-	case macos.DefaultBool(setupPending) && a.panel.ResumeSetup():
-		// Granting a permission often restarts Kami midway through.
+	if first && !macos.DefaultBool("setupDismissed") {
 		a.showPanel()
 	}
 }
 
 // applyShortcuts registers the global shortcuts of c.
 func (a *app) applyShortcuts(c *config.Config) {
+	if a.hasShortcuts && a.registered == c.Shortcuts {
+		return
+	}
+	a.registered = c.Shortcuts
+	a.hasShortcuts = true
 	a.log.Info("apply shortcuts", "panel", c.Shortcuts.Panel, "selection", c.Shortcuts.Selection, "capture", c.Shortcuts.Capture)
 	bindings := []hotkey.Binding{
 		{Name: "panel", Shortcut: c.Shortcuts.Panel, Action: a.togglePanel},
 		{Name: "selection", Shortcut: c.Shortcuts.Selection, Action: a.importSelection},
 		{Name: "capture", Shortcut: c.Shortcuts.Capture, Action: a.startCapture},
 	}
-	a.hotkeys.Apply(bindings)
+	failed := a.hotkeys.Apply(bindings)
+	message := ""
+	if len(failed) > 0 {
+		message = "快捷键 " + strings.Join(failed, "、") + " 无法注册，请检查冲突或修改配置"
+	}
+	a.panel.ShortcutWarning(message)
+	conflict := a.menu.ItemByID("conflict")
+	conflict.SetVisible(message != "")
+	if message != "" {
+		conflict.SetLabel(message)
+	}
 	// The menu shows the combinations; a double tap has no way to be shown
 	// there.
 	for id, shortcut := range map[string]string{"show": c.Shortcuts.Panel, "capture": c.Shortcuts.Capture} {
@@ -293,26 +322,20 @@ func (a *app) applyShortcuts(c *config.Config) {
 			})
 		}
 	}
+	label := "权限…"
 	if len(a.doubleTaps) > 0 {
 		a.watchKeys()
+		if !a.tapping {
+			label = "权限… · 双击快捷键未开启"
+		}
 	}
+	a.menu.ItemByID("permissions").SetLabel(label)
 }
 
 // doubleTap is a shortcut that is a double tap, and what it does.
 type doubleTap struct {
 	tap    *hotkey.DoubleTap
 	action func()
-}
-
-// applyLaunchAtLogin makes the app a login item, or not, as config.json says.
-// Only a packaged app can be one.
-func (a *app) applyLaunchAtLogin(c *config.Config) {
-	if !mygo.App.IsPackaged() || mygo.App.OpenAtLogin() == c.LaunchAtLogin {
-		return
-	}
-	if err := mygo.App.SetOpenAtLogin(c.LaunchAtLogin); err != nil {
-		a.log.Warn("open at login", "err", err)
-	}
 }
 
 // startCapture hides the panel and freezes the screen for a region.
@@ -330,10 +353,11 @@ func (a *app) captured(r capture.Result) {
 	switch {
 	case r.Canceled:
 	case errors.Is(r.Err, macos.ErrNoScreenAccess):
-		a.requestPermission(operator.PermScreenRecording)
+		a.panel.OpenPermissions()
+		a.showPanel()
 	case r.Err != nil:
 		a.log.Warn("capture", "err", r.Err)
-		macos.CaptureFailureFeedback()
+		a.panel.Notify("截图识别失败，请检查屏幕录制权限并重试。")
 	case r.Text == "":
 		a.panel.ImportCaptured("")
 	default:
@@ -348,15 +372,13 @@ func (a *app) importSelection() {
 	if a.captureBusy() || a.readingSelection {
 		return
 	}
-	if a.panel.Visible() {
+	if a.panel.Visible() && !a.panel.Pinned() {
 		a.panel.Hide()
 		return
 	}
 	if !macos.AXTrusted() {
-		// Without Accessibility there is no selection to read; macOS shows
-		// the way to grant it.
-		a.requestPermission(operator.PermAccessibility)
-		a.panel.Notify("带入选区需要「辅助功能」权限。开关已打开仍无效时，从列表中移除 Kami 再重新添加。")
+		a.panel.OpenPermissions()
+		a.showPanel()
 		return
 	}
 	if a.clipboard == nil {
@@ -383,10 +405,13 @@ func (a *app) importSelection() {
 // watchKeys starts the event tap that sees double taps, once Input
 // Monitoring is granted.
 func (a *app) watchKeys() {
-	if a.tapping {
+	if a.tapping || len(a.doubleTaps) == 0 || !macos.ListenAccess() {
 		return
 	}
 	err := macos.WatchKeys(func(ev macos.KeyEvent) {
+		if len(a.doubleTaps) == 0 {
+			return
+		}
 		now, mods := time.Now(), hotkey.ModifiersOf(ev.Flags)
 		for _, d := range a.doubleTaps {
 			if d.tap.Feed(now, mods, ev.KeyDown) {
@@ -394,15 +419,14 @@ func (a *app) watchKeys() {
 			}
 		}
 	})
-	if errors.Is(err, macos.ErrNoListenAccess) && a.mayAskListen && !a.asked[operator.PermInputMonitoring] {
-		// macOS prompts once, and applies a grant after a restart.
-		a.promptPermission(operator.PermInputMonitoring)
-	}
 	if err != nil {
 		a.log.Warn("watch keys", "err", err)
 		return
 	}
 	a.tapping = true
+	if a.menu != nil {
+		a.menu.ItemByID("permissions").SetLabel("权限…")
+	}
 }
 
 // watchConfig reloads the store whenever config.json changes, until ctx ends.
@@ -436,20 +460,56 @@ func (a *app) watchConfig(ctx context.Context) {
 // showSnapshot shows a configuration in the menu, and checks the model's
 // connection when the model changed. Main thread only.
 func (a *app) showSnapshot(s config.Snapshot) {
-	if m := s.Config.Model; !reflect.DeepEqual(m, a.conn.model) {
-		a.conn = connection{}
+	m := s.Config.Model
+	if !reflect.DeepEqual(m, a.conn.model) {
+		a.cancelProbe()
+		a.conn = connection{model: m}
 		if m != nil {
-			copied := *m
-			a.conn.model = &copied
-			a.check(copied)
+			if reflect.DeepEqual(m, a.tested.Model) {
+				a.conn = connection{model: m, known: true, reply: a.tested.Reply, took: a.tested.Took}
+				a.tested = panel.Connection{}
+			} else {
+				a.check(*m)
+			}
 		}
 	}
 	a.showStatus()
 }
 
-// setupPending is the user default set while the permission step after the
-// first model is unfinished.
-const setupPending = "permissionSetupPending"
+func (a *app) testedModel(result panel.Connection) {
+	if result.Model == nil {
+		a.tested = panel.Connection{}
+		return
+	}
+	if reflect.DeepEqual(a.conn.model, result.Model) {
+		a.cancelProbe()
+		a.conn.known = true
+		a.conn.reply = result.Reply
+		a.conn.took = result.Took
+		a.conn.err = result.Err
+		a.showStatus()
+	} else if result.Err == nil {
+		a.tested = result
+	}
+}
+
+func (a *app) beginRequest(m config.Model) func(error) {
+	a.requests++
+	seq, check := a.requests, a.checks
+	return func(err error) {
+		if seq == a.requests && check == a.checks && reflect.DeepEqual(&m, a.conn.model) {
+			a.requestEnded(err)
+		}
+	}
+}
+
+func (a *app) cancelProbe() {
+	a.checks++
+	if a.cancelCheck != nil {
+		a.cancelCheck()
+		a.cancelCheck = nil
+	}
+}
 
 // checkTimeout bounds the check of a newly configured model.
 const checkTimeout = 30 * time.Second
@@ -457,18 +517,24 @@ const checkTimeout = 30 * time.Second
 // check sends the model a ping, as `Kami check` does, so the menu can say
 // whether it answers before the user sends anything.
 func (a *app) check(m config.Model) {
+	a.cancelProbe()
+	a.conn.known = false
+	a.conn.reply = ""
+	a.conn.err = nil
 	if m.APIKey == "" && m.Auth != config.AuthNone {
 		return
 	}
-	a.checks++
 	n := a.checks
+	ctx, cancel := context.WithTimeout(context.Background(), checkTimeout)
+	a.cancelCheck = cancel
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), checkTimeout)
 		defer cancel()
-		_, took, err := llm.Ping(ctx, llm.HTTP{}, m, m.APIKey)
+		reply, took, err := llm.Ping(ctx, llm.HTTP{}, m, m.APIKey)
 		a.log.Info("model check", "ok", err == nil, "ms", took.Milliseconds())
 		mygo.RunOnMain(func() {
 			if n == a.checks {
+				a.cancelCheck = nil
+				a.conn.reply, a.conn.took = llm.Redact(reply, m), took
 				a.conn.known, a.conn.err = true, err
 				a.showStatus()
 			}
@@ -482,13 +548,16 @@ func (a *app) requestEnded(err error) {
 	if a.conn.model == nil || !tellsConnection(err) {
 		return
 	}
-	a.checks++ // a check still running is older news
+	a.cancelProbe() // a check still running is older news
 	a.conn.known, a.conn.err = true, err
 	a.showStatus()
 }
 
 // showUpdate shows the newer version in the menu. Main thread only.
 func (a *app) showUpdate() {
+	if a.panel != nil {
+		a.panel.UpdateChanged()
+	}
 	if a.menu == nil {
 		return
 	}
@@ -529,11 +598,12 @@ func (a *app) showStatus() {
 		}
 	}
 	a.tray.SetToolTip(tooltip)
+	a.panel.SetConnection(panel.Connection{Model: a.conn.model, Known: a.conn.known, Err: a.conn.err, Reply: a.conn.reply, Took: a.conn.took})
 }
 
 func (a *app) logSnapshot(s config.Snapshot) {
 	if s.Err != nil {
-		a.log.Warn("config has errors, retaining usable settings", "problems", s.Err.Error())
+		a.log.Warn("config has errors, retaining usable settings")
 		return
 	}
 	a.log.Info("config loaded", "model", s.Config.Model != nil, "modes", len(s.Config.Modes))

@@ -2,13 +2,12 @@ package app
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo"
 
 	"github.com/Umupa/Kami/internal/config"
-	"github.com/Umupa/Kami/internal/design"
 	"github.com/Umupa/Kami/internal/macos"
 	"github.com/Umupa/Kami/internal/mode"
 	"github.com/Umupa/Kami/internal/operator"
@@ -28,23 +27,9 @@ var permissions = []struct {
 
 // operatorState describes the app to the operator.
 func (a *app) operatorState() operator.State {
-	file, _ := os.ReadFile(a.store.Path())
 	s := operator.State{
-		Version:     mygo.App.Version(),
-		ConfigPath:  a.store.Path(),
-		File:        file,
-		Config:      a.store.Snapshot().Config,
-		Permissions: a.permissionStates(),
-	}
-	s.Dark = mygo.Theme.IsDark()
-	s.Palettes = make(map[string]map[string]string)
-	for _, name := range design.ThemeNames {
-		s.Palettes[name] = design.Themes[name].Colors()
-	}
-	if s.Config != nil {
-		for _, t := range s.Config.Themes {
-			s.Palettes[t.ID] = design.Derive(design.Themes[t.Base], t.Colors).Colors()
-		}
+		Version: mygo.App.Version(), Dark: mygo.Theme.IsDark(),
+		Config: a.store.Snapshot().Config, Permissions: a.permissionStates(),
 	}
 	return s
 }
@@ -70,29 +55,29 @@ func (a *app) permissionStates() []operator.Permission {
 	return states
 }
 
-// requestPermission asks for a permission the user means to grant now: the
-// macOS prompt, which also lists Kami on the permission's page of System
-// Settings, then that page. The page opens a moment after the prompt: opened
-// together, it shows the list before Kami is in it. Main thread only.
+// Request first so macOS can list Kami before opening Settings.
 func (a *app) requestPermission(id string) {
 	for _, p := range permissions {
 		if p.id != id || p.granted() {
 			continue
 		}
-		a.promptPermission(id)
-		time.AfterFunc(settingsDelay, func() {
-			mygo.RunOnMain(func() {
-				if !p.granted() {
-					a.log.Info("permission settings opened", "permission", id)
-					_ = mygo.Shell.OpenExternal("x-apple.systempreferences:com.apple.preference.security?" + p.page)
-				}
-			})
-		})
+		if !a.asked[id] {
+			a.promptPermission(id)
+			return
+		}
+		_ = mygo.Shell.OpenExternal("x-apple.systempreferences:com.apple.preference.security?" + p.page)
 	}
 }
 
-// settingsDelay is how long System Settings waits after a permission prompt.
-const settingsDelay = 1500 * time.Millisecond
+func temporaryBundle(exe string) bool {
+	return strings.HasPrefix(exe, "/Volumes/") || strings.Contains(exe, "/AppTranslocation/")
+}
+func installHint() string {
+	if exe, err := os.Executable(); err == nil && temporaryBundle(exe) {
+		return "请将 Kami 拖入「应用程序」后重新打开，以便安装更新。"
+	}
+	return ""
+}
 
 // promptPermission shows macOS's prompt for a permission, which it does once
 // per run at most. Main thread only.
@@ -114,8 +99,8 @@ func (a *app) promptPermission(id string) {
 // the model.
 func (a *app) agentPrompt() string {
 	exe, err := mygo.App.Path(mygo.PathExe)
-	if err != nil {
-		exe = "Kami"
+	if err != nil || temporaryBundle(exe) {
+		exe = filepath.Join("/Applications/Kami.app/Contents/MacOS", "Kami")
 	}
 	return config.AgentPrompt(config.PromptInput{Exe: exe, Dir: a.configDir, Config: a.store.Snapshot().Config})
 }
@@ -123,10 +108,10 @@ func (a *app) agentPrompt() string {
 // applyOps writes an operator edit to config.json, keeping the file before
 // it for undo; the watch reloads the store as for any edit.
 func (a *app) applyOps(ops []config.Op) ([]config.Change, error) {
-	before, err := os.ReadFile(a.store.Path())
-	if err != nil {
-		return nil, err
-	}
+	return a.applyVersion(a.store.Original(), ops)
+}
+
+func (a *app) applyVersion(before []byte, ops []config.Op) ([]config.Change, error) {
 	after, changes, err := config.ApplyOps(before, ops, mode.Check)
 	if err != nil {
 		return nil, err
@@ -134,11 +119,10 @@ func (a *app) applyOps(ops []config.Op) ([]config.Change, error) {
 	if len(changes) == 0 {
 		return nil, nil
 	}
-	if err := config.WriteFile(a.store.Path(), after); err != nil {
+	if err := a.store.Replace(before, after); err != nil {
 		return nil, err
 	}
-	a.undo = before
-	a.store.Reload()
+	a.undo, a.undoVersion = before, after
 	a.log.Info("operator changed config", "fields", len(changes))
 	return changes, nil
 }
@@ -148,12 +132,11 @@ func (a *app) undoOps() bool {
 	if a.undo == nil {
 		return false
 	}
-	if err := config.WriteFile(a.store.Path(), a.undo); err != nil {
+	if err := a.store.Replace(a.undoVersion, a.undo); err != nil {
 		a.log.Warn("operator undo", "err", err)
 		return false
 	}
-	a.undo = nil
-	a.store.Reload()
+	a.undo, a.undoVersion = nil, nil
 	return true
 }
 
@@ -161,9 +144,9 @@ func (a *app) undoOps() bool {
 func (a *app) runAction(action string) {
 	switch {
 	case action == operator.ActionCopyAgentPrompt:
-		mygo.Clipboard.WriteText(a.agentPrompt())
+		a.panel.OpenModel()
 	case strings.HasPrefix(action, operator.ActionOpenPermission):
-		a.requestPermission(strings.TrimPrefix(action, operator.ActionOpenPermission))
+		a.panel.OpenPermissions()
 	default:
 		a.log.Warn("operator action", "unknown", action)
 	}
