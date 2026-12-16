@@ -913,7 +913,7 @@ func (p *Panel) failure(c *ui.Context, pal *design.Palette, i int) {
 			ui.Text(c, title).FontSize(p.sz.Label).FontWeight(600).TextColor(pal.Bright)
 			if status != 0 {
 				ui.Box(c).Background(pal.Danger.Alpha(0.15)).Radius(5).Padding(1.5, 6).Shrink(0).Children(func() {
-					ui.Text(c, fmt.Sprintf("HTTP %d", status)).Font(design.CodeFamily).FontFeatures("tnum").FontSize(p.sz.Caption).FontWeight(600).TextColor(errCol)
+					ui.Text(c, fmt.Sprintf("HTTP %d", status)).FontFeatures("tnum").FontSize(p.sz.Caption).FontWeight(600).TextColor(errCol)
 				})
 			}
 			ui.Spacer(c)
@@ -944,7 +944,7 @@ func (p *Panel) failure(c *ui.Context, pal *design.Palette, i int) {
 			}
 			ui.Box(c).FillWidth().Background(pal.Field()).Border(1, pal.BorderSoft()).Radius(6).Padding(6, 10).Children(func() {
 				ui.Text(c, fmt.Sprintf("%s · %s · %d ms · %s", t.Host, phase, t.Elapsed.Milliseconds(), le.Kind.String())).
-					Font(design.CodeFamily).FontFeatures("tnum").TextColor(pal.Muted).FontSize(p.sz.Caption)
+					FontFeatures("tnum").TextColor(pal.Muted).FontSize(p.sz.Caption)
 			})
 		}
 		if fix {

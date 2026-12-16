@@ -334,10 +334,7 @@ func (p *Panel) menuView(c *ui.Context, pal *design.Palette) {
 					if color.A == 0 {
 						color = pal.Bright
 					}
-					kt := ui.Text(c, it.key).FontSize(p.sz.Label).FontWeight(600).TextColor(color).Width(150).MaxLines(1)
-					if kind == menuCommands {
-						kt.Font(design.CodeFamily)
-					}
+					ui.Text(c, it.key).FontSize(p.sz.Label).FontWeight(600).TextColor(color).Width(150).MaxLines(1)
 					if len(it.swatch) > 0 {
 						ui.Row(c).Gap(3).Children(func() {
 							for _, col := range it.swatch {

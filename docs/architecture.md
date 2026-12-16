@@ -72,7 +72,7 @@ Kami/
 │   ├── note/               笔记：目录、读写、列表与搜索、标题、着色；不依赖 UI
 │   ├── config/             配置读写、校验、schema、热加载、配置提示词
 │   ├── cli/                命令行子命令：check
-│   ├── design/             设计 token：颜色、字号、间距、动效时长；themes/ 内置主题
+│   ├── design/             设计 token：颜色、字号、间距、动效时长；themes/ 内置主题；fonts/ 内置字体
 │   └── macos/              purego 绑定，按框架分文件
 ├── assets/icon-fox.png     Dock 图标的原图
 ├── resources/icon.png      由原图生成的应用图标
@@ -82,7 +82,7 @@ Kami/
 
 依赖方向：`app` → `panel` / `capture` / `hotkey` → `session` / `mode` / `selection` → `llm` / `config` → `macos`。`session`、`mode`、`llm`、`config` 不依赖 UI，全部可以无窗口测试。
 
-**字体**（F1.8）使用 MyGo 的 `system-ui` 与 `monospace`，由 Core Text 选择实际字形。旧配置的 `caskaydia` 值是兼容别名。
+**字体**（F1.8）：`design/fonts/` 保存 CaskaydiaCove Nerd Font 的四种字重与许可证，通过 `go:embed` 编入程序。启动时、任何排版之前调用 `design.LoadFont`，只注册一次；失败返回启动错误，不静默替换。界面、正文与代码统一使用 `design.FontFamily`，不设替代字体链，缺失的字形由 Core Text 补齐。配置 `font` 只接受 `caskaydia`。
 
 **图标**（F11.1、F2.7）：`swift scripts/icon.swift` 从 `assets/icon-fox.png` 取出中央的深色标记（检查轮廓没有碰到搜索边界），把亮度转为透明度以保留抗锯齿与镂空，等比居中生成 1024×1024、浅色满版底的 `resources/icon.png`，原子写入并随仓库提交；只在换图稿时运行，普通构建不需要 Swift。MyGo 把它转换为 `.icns`。菜单栏图标不来自原图：`app.trayIcon` 首次调用时通过 `sync.Once` 绘制并缓存空闲与忙碌两份 18pt 模板（36px，4×4 子像素抗锯齿，透明眼部），系统负责着色；忙碌模板带圆点；离屏预览在 `internal/app/testdata/tray-icons.png`。
 

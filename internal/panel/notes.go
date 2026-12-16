@@ -430,7 +430,7 @@ func (p *Panel) noteView(c *ui.Context, pal *design.Palette) {
 		ui.Row(c).FillWidth().Gap(8).Padding(7, design.SpaceX).Background(pal.DangerFill()).BorderWidth(0, 0, 1, 0).BorderColor(pal.DangerBorder()).AlignItems(ui.Center).Children(func() {
 			errCol := pal.DangerText()
 			ui.Icon(c, alertIcon).Size(13, 13).TextColor(errCol)
-			ui.Text(c, filepath.Base(key)).Font(design.CodeFamily).FontSize(p.sz.Caption).FontWeight(600).TextColor(errCol).Grow(1).Shrink(1).MinWidth(0).MaxLines(1)
+			ui.Text(c, filepath.Base(key)).FontSize(p.sz.Caption).FontWeight(600).TextColor(errCol).Grow(1).Shrink(1).MinWidth(0).MaxLines(1)
 			setupButton(c, pal, "另存副本", p.sz.Caption, chosen, func() { p.recoverFile(key, true) })
 			setupButton(c, pal, "放弃草稿并重读", p.sz.Caption, outline, func() { p.recoverFile(key, false) })
 		})

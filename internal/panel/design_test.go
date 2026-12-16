@@ -119,7 +119,7 @@ func TestFontSize(t *testing.T) {
 	h.tt.Type("hello")
 	h.tt.Key(0, ui.KeyEnter)
 	h.drain()
-	h.snapshot("font-system")
+	h.snapshot("font-caskaydia")
 	h.tt.Key(ui.Cmd, ui.Key0)
 	h.tt.Frame()
 	if h.p.sz.Body != 13.5 {

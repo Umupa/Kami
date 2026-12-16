@@ -306,7 +306,7 @@ func (c *Config) validate(raw map[string]any) []Problem {
 		add("theme", "必须是 %s 之一，或 themes 里某个主题的 id", strings.Join(Themes, "、"))
 	}
 	if c.Font != "" && !slices.Contains(Fonts, c.Font) {
-		add("font", "仅支持 caskaydia（兼容值，实际使用系统字体）")
+		add("font", "仅支持 caskaydia（应用内置的 CaskaydiaCove Nerd Font）")
 	}
 	if size, ok := raw["fontSize"].(float64); ok && (size < MinFontSize || size > MaxFontSize) {
 		add("fontSize", "必须在 %d 到 %d 之间", MinFontSize, MaxFontSize)

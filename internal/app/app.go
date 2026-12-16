@@ -18,7 +18,7 @@ import (
 
 	"github.com/Umupa/Kami/internal/capture"
 	"github.com/Umupa/Kami/internal/config"
-
+	"github.com/Umupa/Kami/internal/design"
 	"github.com/Umupa/Kami/internal/hotkey"
 	"github.com/Umupa/Kami/internal/llm"
 	"github.com/Umupa/Kami/internal/macos"
@@ -79,6 +79,10 @@ func Run() error {
 	// The app is written in Simplified Chinese only, so MyGo's own controls
 	// and menu items speak it too.
 	mygo.App.SetLanguages("zh-Hans")
+
+	if err := design.LoadFont(); err != nil {
+		return err
+	}
 
 	dataDir, err := mygo.App.Path(mygo.PathUserData)
 	if err != nil {

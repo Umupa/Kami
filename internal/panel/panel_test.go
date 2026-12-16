@@ -62,6 +62,9 @@ func newHarness(t *testing.T, client llm.Client) *harness {
 // newHarnessWith drives a panel on config.json as given.
 func newHarnessWith(t *testing.T, client llm.Client, configJSON string) *harness {
 	t.Helper()
+	if err := design.LoadFont(); err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, config.FileName)
 	if err := os.WriteFile(path, []byte(configJSON), 0o600); err != nil {

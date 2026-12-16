@@ -312,7 +312,7 @@
       }
     },
     "font": {
-      "description": "正文使用系统字体，代码使用系统等宽字体。保留 caskaydia 作为兼容值。",
+      "description": "固定使用应用内置的 CaskaydiaCove Nerd Font，正文和代码使用同一字体。仅接受 caskaydia，不支持切换字体。",
       "enum": [
         "caskaydia"
       ],

@@ -121,7 +121,7 @@ func setupKeycap(c *ui.Context, pal *design.Palette, label string, size float32)
 
 func monoBadge(c *ui.Context, pal *design.Palette, label string, size float32) {
 	ui.Box(c).Background(pal.Well()).Border(1, pal.BorderSoft()).Radius(5).Padding(1.5, 6).Shrink(0).Children(func() {
-		ui.Text(c, label).Font(design.CodeFamily).FontFeatures("tnum").FontSize(size).TextColor(pal.Muted)
+		ui.Text(c, label).FontFeatures("tnum").FontSize(size).TextColor(pal.Muted)
 	})
 }
 
@@ -135,7 +135,7 @@ func statusBadge(c *ui.Context, pal *design.Palette, dotCol, bg, border, textCol
 			statusDot(c, dotCol)
 		}
 		if mono != "" {
-			ui.Text(c, mono).Font(design.CodeFamily).FontSize(size).FontWeight(600).TextColor(pal.Bright).MaxLines(1)
+			ui.Text(c, mono).FontSize(size).FontWeight(600).TextColor(pal.Bright).MaxLines(1)
 		}
 		if label != "" {
 			ui.Text(c, label).FontSize(size).FontWeight(500).TextColor(textCol).MaxLines(1)
@@ -154,7 +154,7 @@ func alertBanner(c *ui.Context, pal *design.Palette, title, detail string, size 
 				ui.Text(c, title).FontSize(size).FontWeight(600).TextColor(errCol).LineHeight(1.4)
 			}
 			if detail != "" {
-				ui.Text(c, detail).Font(design.CodeFamily).FontSize(max(size-0.5, 10.5)).TextColor(errCol).LineHeight(1.45)
+				ui.Text(c, detail).FontSize(max(size-0.5, 10.5)).TextColor(errCol).LineHeight(1.45)
 			}
 		})
 	})
@@ -540,7 +540,7 @@ func (p *Panel) connectedView(c *ui.Context, pal *design.Palette, compact bool) 
 				monoBadge(c, pal, fmt.Sprintf("%d ms", p.connection.Took.Milliseconds()), p.sz.Caption)
 			})
 			ui.Row(c).FillWidth().Background(pal.Field()).Border(1, pal.BorderSoft()).Radius(7).Padding(9, 12).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "hello").Font(design.CodeFamily).FontSize(p.sz.Body).TextColor(pal.Muted)
+				ui.Text(c, "hello").FontSize(p.sz.Body).TextColor(pal.Muted)
 				ui.Text(c, "→").FontSize(p.sz.Body).FontWeight(700).TextColor(pal.Accent)
 				ui.Text(c, p.connection.Reply).FontSize(p.sz.Source).FontWeight(600).TextColor(pal.Bright).Grow(1)
 			})
@@ -580,7 +580,7 @@ func (p *Panel) agentView(c *ui.Context, pal *design.Palette, compact bool) {
 			if !compact {
 				ui.Icon(c, fileIcon).Size(14, 14).TextColor(pal.Faint)
 			}
-			ui.Text(c, s.path).Font(design.CodeFamily).FontSize(p.sz.Caption).TextColor(pal.Muted).Grow(1).MinWidth(0).Selectable()
+			ui.Text(c, s.path).FontSize(p.sz.Caption).TextColor(pal.Muted).Grow(1).MinWidth(0).Selectable()
 			var fldIcon *ui.SVG
 			if !compact {
 				fldIcon = folderIcon
@@ -720,7 +720,7 @@ func (p *Panel) modelForm(c *ui.Context, pal *design.Palette, compact bool) {
 		cardGap = 6
 	}
 
-	field := func(key, hint string, v *string, password, mono bool, aux func()) {
+	field := func(key, hint string, v *string, password bool, aux func()) {
 		ui.Column(c.Key("field-" + key)).FillWidth().Gap(4).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 				ui.Text(c, key).FontSize(label).FontWeight(600).TextColor(pal.Text)
@@ -740,9 +740,6 @@ func (p *Panel) modelForm(c *ui.Context, pal *design.Palette, compact bool) {
 					m.APIKey = ""
 				}
 			}).OnSubmit(p.testModel)
-			if mono && *v != "" {
-				input.Font(design.CodeFamily)
-			}
 			if password {
 				input.Password()
 			}
@@ -794,12 +791,12 @@ func (p *Panel) modelForm(c *ui.Context, pal *design.Palette, compact bool) {
 							ui.Box(c).Background(pal.Well()).Border(1, pal.BorderSoft()).Radius(5).Padding(1.5, 6).Shrink(0).Children(func() {
 								ui.Text(c, choice.Source).FontSize(captionSize).FontWeight(600).TextColor(pal.Muted)
 							})
-							t := ui.Text(c, choice.ID).Font(design.CodeFamily).FontSize(label).TextColor(pal.Bright).Grow(1).MinWidth(0).MaxLines(1)
+							t := ui.Text(c, choice.ID).FontSize(label).TextColor(pal.Bright).Grow(1).MinWidth(0).MaxLines(1)
 							if active {
 								t.FontWeight(600)
 							}
 							if host := endpointHost(choice.Endpoint); host != "" && !compact {
-								ui.Text(c, host).Font(design.CodeFamily).FontSize(captionSize).TextColor(pal.Muted).Shrink(0)
+								ui.Text(c, host).FontSize(captionSize).TextColor(pal.Muted).Shrink(0)
 							}
 						})
 					}
@@ -928,7 +925,7 @@ func (p *Panel) modelForm(c *ui.Context, pal *design.Palette, compact bool) {
 			if s.tab != apiTab {
 				ui.Divider(c).Background(pal.BorderSoft())
 			}
-			field("服务地址", "https://example.com/v1 或完整请求地址", &m.Endpoint, false, true, func() {
+			field("服务地址", "https://example.com/v1 或完整请求地址", &m.Endpoint, false, func() {
 				segmentedControl(c, pal, "address-type", []segItem{
 					{key: "addr-base", label: "基础地址", on: s.base, click: func() { s.invalidate(); s.savedEndpoint = ""; s.base = true }},
 					{key: "addr-full", label: "完整地址", on: !s.base, click: func() { s.invalidate(); s.base = false }},
@@ -938,10 +935,10 @@ func (p *Panel) modelForm(c *ui.Context, pal *design.Palette, compact bool) {
 				resolved := llm.SafeEndpoint(config.Endpoint(m.Endpoint, m.Format, s.base))
 				ui.Row(c.Key("endpoint-preview")).FillWidth().Background(pal.Well()).Border(1, pal.BorderSoft()).Radius(7).Padding(6, 10).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Box(c).Background(pal.Chosen()).Radius(4).Padding(1.5, 5).Shrink(0).Children(func() {
-						ui.Text(c, "POST").Font(design.CodeFamily).FontSize(max(captionSize-1, 9.5)).FontWeight(700).TextColor(pal.Accent)
+						ui.Text(c, "POST").FontSize(max(captionSize-1, 9.5)).FontWeight(700).TextColor(pal.Accent)
 					})
 					ui.Text(c, "请求将发送到").FontSize(captionSize).TextColor(pal.Muted).Shrink(0)
-					ui.Text(c, resolved).Font(design.CodeFamily).FontSize(captionSize).TextColor(pal.Text).Grow(1).MinWidth(0)
+					ui.Text(c, resolved).FontSize(captionSize).TextColor(pal.Text).Grow(1).MinWidth(0)
 				})
 			}
 
@@ -1023,7 +1020,7 @@ func (p *Panel) modelForm(c *ui.Context, pal *design.Palette, compact bool) {
 						})
 					}
 				}
-				field("API Key", hint, &m.APIKey, true, false, keyAux)
+				field("API Key", hint, &m.APIKey, true, keyAux)
 			}
 			renderModel := func() {
 				var modelAux func()
@@ -1045,7 +1042,7 @@ func (p *Panel) modelForm(c *ui.Context, pal *design.Palette, compact bool) {
 						})
 					}
 				}
-				field("模型 ID", "填写服务商提供的模型名称", &m.Model, false, true, modelAux)
+				field("模型 ID", "填写服务商提供的模型名称", &m.Model, false, modelAux)
 			}
 
 			if s.details && !compact && w >= 640 && m.Auth != config.AuthNone {
