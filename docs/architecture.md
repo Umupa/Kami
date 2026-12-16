@@ -24,8 +24,8 @@
 
 | 项 | 选择 | 说明 |
 | --- | --- | --- |
-| 语言 | Go 1.27（`go.mod` 写 `go 1.27.2`） | MyGo 要求 1.27+；只要 Command Line Tools，不需要 Xcode；没有 cgo，在任一台 Mac 上就能交叉编译 arm64 与 amd64 |
-| 框架 | [MyGo](https://github.com/egoist/mygo) v0.5.5，锁定精确版本 | CLI 作为 module tool（`go tool mygo`），不全局安装；升级单独评估 |
+| 语言 | Go 1.27（`go.mod` 写 `go 1.27.3`） | MyGo 要求 1.27+；只要 Command Line Tools，不需要 Xcode；没有 cgo，在任一台 Mac 上就能交叉编译 arm64 与 amd64 |
+| 框架 | [MyGo](https://github.com/egoist/mygo) v0.11.1，锁定精确版本 | CLI 作为 module tool（`go tool mygo`），不全局安装；升级单独评估 |
 | UI | MyGo 原生 UI，即时模式：视图是状态的函数，在主线程上按需重建 | 后台 goroutine 经 `Window.Update` 回到主线程 |
 | Markdown | `mygo/ui/markdown` | GFM、增量解析、半截语法、匀速出字与淡入（`Options.Reveal`）、代码高亮、复制还原 Markdown |
 | 系统调用 | [purego](https://github.com/ebitengine/purego) v0.11.1 与 `purego/objc` | 全部封装在 `internal/macos`；MyGo 自己的 Objective-C 封装在它的 `internal/` 里，不能引用 |
@@ -153,7 +153,7 @@ SSE 字节流 ─► 解析器 ─► 请求私有追加缓冲 ─► 每帧只�
 ```
 
 - SSE 逐行按字节解码，单行与单事件上限均为 16 MiB。请求持有追加缓冲，首次增量触发一帧，绘制前合并读取。隐藏、切换模式或打开设置时只追加，完成时同步最终结果。滚动裁切的两条边只按透明度淡出，中心一次复制；不能用面板背景色覆盖，否则会加厚毛玻璃背景并在流式输出时形成亮带。
-- 原文与笔记编辑框用 MyGo 的索引文本缓冲，按版本同步正文。翻译目标和命令菜单按输入及配置复用。超过 32 KiB 的原文按 UTF-8 边界分段编辑，避免系统排版一次处理超长单行。长纯文本回复从空白处拆成独立布局，复制及上下文仍取原始字符串。
+- 原文与笔记编辑框用 MyGo 的索引文本缓冲，按版本同步正文。翻译目标和命令菜单按输入及配置复用。超过 32 KiB 的原文按 UTF-8 边界分段编辑，避免系统排版一次处理超长单行。单行纯文本回复按固定大小拆成连续的 Markdown 视图：边界只取决于已收到的字节，已固定块不随新内容移动，末块继续使用 Reveal 流式出字；复制及上下文仍取原始字符串。
 - 表格由 Kami 的 Markdown 块回调按结果区宽度分配列宽：短列保持自然宽度，长列共享剩余空间并换行；不可断开的词和代码占住各自的最小宽度，只有最小列宽总和也放不下时才横向滚动。
 - 匀速出字、淡入、半截语法交给 `ui/markdown` 的 `Reveal`：约 0.4 秒内追平缓冲，按词出字（中文按字）。每一轮是对话流（`ui.List`）里的一个条目。
 - 复制：⌘C 取最后一轮的 Markdown 原文；「纯文本」由同一棵语法树去掉标记得到；富文本由语法树生成 HTML，与纯文本一并写入剪贴板。

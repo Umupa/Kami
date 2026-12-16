@@ -351,6 +351,7 @@ func TestEachModeKeepsItsResult(t *testing.T) {
 	h.tt.Key(0, ui.KeyEnter)
 	close(release)
 	h.drain()
+	h.tt.Advance(time.Second)
 	if !h.tt.HasText("其他模式的结果") || h.tt.HasText("润色的结果") {
 		t.Errorf("after running a second mode: %q", h.tt.Texts())
 	}

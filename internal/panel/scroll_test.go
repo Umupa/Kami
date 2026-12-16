@@ -156,6 +156,53 @@ func TestShortStreamKeepsItsTop(t *testing.T) {
 	}
 }
 
+func TestChineseStreamRevealsGradually(t *testing.T) {
+	h := newHarness(t, script{})
+	h.tt.Frame()
+	h.p.sess = &session.Session{Turns: []session.Turn{{Status: session.Streaming}}}
+	reply := "这是一段没有空格的中文回复。"
+	h.p.sess.Turns[0].Reply = reply
+	h.tt.Frame()
+	if h.tt.HasText(reply) {
+		t.Fatal("Chinese reply appeared all at once")
+	}
+	h.tt.Advance(time.Second)
+	if !h.tt.HasText(reply) {
+		t.Fatal("Chinese reply did not finish revealing")
+	}
+}
+
+func TestLongPlainStreamDoesNotRelayout(t *testing.T) {
+	h := newHarness(t, script{})
+	h.p.place.maxHeight = 720
+	h.p.source = strings.Repeat("Original material.\n", 30)
+	h.p.sourceHeight = 100
+	reply := []rune(strings.Repeat("这是一段没有空格的中文翻译内容。", 150))
+	h.p.sess = &session.Session{Turns: []session.Turn{{
+		Reply:  string(reply[:1350]),
+		Status: session.Streaming,
+	}}}
+	h.tt.Frame()
+	h.tt.Advance(time.Second)
+	h.tt.SetSize(820, h.p.height)
+	h.tt.Frame()
+	lastRows, lastY := h.p.resultRowsH, h.p.list.scroll.Y
+	for end := 1380; end <= 1560; end += 30 {
+		h.p.sess.Turns[0].Reply = string(reply[:end])
+		h.tt.Frame()
+		h.tt.Advance(300 * time.Millisecond)
+		h.tt.SetSize(820, h.p.height)
+		rows, y := h.p.resultRowsH, h.p.list.scroll.Y
+		if rows < lastRows-0.5 {
+			t.Fatalf("reply shrank from %.1f to %.1f at %d runes", lastRows, rows, end)
+		}
+		if h.p.list.FollowEnd && y < lastY-0.5 {
+			t.Fatalf("scroll jumped back from %.1f to %.1f at %d runes", lastY, y, end)
+		}
+		lastRows, lastY = rows, y
+	}
+}
+
 func TestStreamingRespectsReadingPosition(t *testing.T) {
 	h := newHarness(t, script{})
 	h.tt.Frame()

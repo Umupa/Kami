@@ -149,7 +149,7 @@ func (a *app) ready(ctx context.Context) {
 		InstallHint:       installHint(),
 		Permissions:       a.permissionStates,
 		RequestPermission: a.requestPermission,
-		Relaunch:          mygo.App.Relaunch,
+		Relaunch:          func() { mygo.App.Relaunch() },
 		OnDismiss:         func() { macos.SetDefaultBool("setupDismissed", true) },
 		Dismissed:         macos.DefaultBool("setupDismissed"),
 		Updates: panel.Updates{

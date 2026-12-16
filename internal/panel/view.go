@@ -805,15 +805,8 @@ func (p *Panel) turnView(c *ui.Context, pal *design.Palette, i int) {
 		switch {
 		case t.Reply == "" && t.Status == session.Streaming:
 			p.thinking(c, pal)
-		case len(t.Reply) > 4096 && !p.sess.Operator && !strings.ContainsAny(t.Reply, "\n`\\*_~<[]|#&"):
-			ui.Column(c).Gap(0).Children(func() {
-				rest := t.Reply
-				for len(rest) > 0 {
-					i := splitText(rest, 1200)
-					ui.Text(c, rest[:i]).FontSize(p.sz.Body).TextColor(pal.Text).Selectable()
-					rest = rest[i:]
-				}
-			})
+		case !p.sess.Operator && plainOneLine(t.Reply):
+			p.plainStream(c, t.Reply, t.Status == session.Streaming)
 		case t.Status == session.Streaming && p.sess.Operator:
 			markdown.Stream(c, operator.Visible(t.Reply), &p.md)
 		case t.Status == session.Streaming:
@@ -827,6 +820,48 @@ func (p *Panel) turnView(c *ui.Context, pal *design.Palette, i int) {
 		}
 		if i < len(p.sess.Turns)-1 && turn.Hovered() && t.Reply != "" && t.Status != session.Streaming {
 			p.turnActions(c, pal, i)
+		}
+	})
+}
+
+// plainOneLine reports a reply Core Text would otherwise shape as one
+// unbounded paragraph. Chunking it keeps streaming layout bounded; using
+// the same chunks from the first frame avoids a re-layout when it grows.
+func plainOneLine(s string) bool {
+	if s == "" || strings.ContainsAny(s, "\n`\\*_~<[]|#&") {
+		return false
+	}
+	if strings.HasPrefix(s, "    ") || strings.HasPrefix(s, "\t") || strings.HasPrefix(s, ">") {
+		return false
+	}
+	if len(s) >= 2 && (s[0] == '-' || s[0] == '+') && (s[1] == ' ' || s[1] == '\t') {
+		return false
+	}
+	for i := 0; i < len(s) && s[i] >= '0' && s[i] <= '9'; i++ {
+		if i+2 < len(s) && (s[i+1] == '.' || s[i+1] == ')') && (s[i+2] == ' ' || s[i+2] == '\t') {
+			return false
+		}
+	}
+	return true
+}
+
+// plainStream lays out a plain one-line reply in fixed-size Markdown views.
+// Chunk boundaries depend only on bytes already received, so completed
+// chunks never move as new text arrives. The last chunk streams with the
+// same Reveal as any other reply instead of switching renderers midway.
+func (p *Panel) plainStream(c *ui.Context, reply string, streaming bool) {
+	const chunk = 3072
+	ui.Column(c).Gap(0).Children(func() {
+		rest := reply
+		for len(rest) > 0 {
+			n := splitText(rest, chunk)
+			part := rest[:n]
+			rest = rest[n:]
+			if streaming && rest == "" {
+				markdown.Stream(c, part, &p.md)
+			} else {
+				markdown.View(c, part, &p.md)
+			}
 		}
 	})
 }
