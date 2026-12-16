@@ -2676,6 +2676,7 @@ code {
   background: var(--surface);
   color: var(--bright);
   font-weight: 700;
+  white-space: nowrap;
 }
 
 .md td,

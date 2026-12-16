@@ -11,10 +11,11 @@ import (
 // and the run parameters, come from the contract System adds, so a prompt
 // edited in config.json cannot lose them.
 const (
-	translatePrompt = `Translate the text accurately and fluently. If it is not in my_language, translate it into my_language; if it is in my_language, translate it into foreign_language.
-Polish phrasing in the target language to read naturally. When the text is disorganized or dense, format it cleanly with appropriate paragraphs, lists, or tables.
+	translatePrompt = `Translate the whole text into one target language. Choose my_language unless all of its prose is already in my_language, in which case choose foreign_language. Do not choose a direction from the majority language of mixed text.
+Translate every prose sentence and quoted explanation that is not already in the target language. Write the whole result naturally in the target language; do not leave sections in their source language or return the original unchanged unless all of its prose is already in the target language.
+Polish phrasing in the target language. When the text is disorganized or dense, format it cleanly with appropriate paragraphs, lists, or tables.
 The text may be copied from a terminal or recognized from a screenshot: drop box-drawing characters, terminal markers and line breaks that only come from the width of the screen, and join the lines into the paragraphs they were.
-Keep code, file paths, commands, identifiers, brand names and error messages exactly as they are. Preserve or improve the Markdown structure.`
+Keep code, file paths, commands, identifiers, brand names and literal error text exactly as they are, but still translate the surrounding explanation. Preserve or improve the Markdown structure.`
 
 	improvePrompt = `Improve the text in its own language: fix grammar, spelling and phrasing. Make it clear and natural without changing its meaning, tone, or perspective.
 When the text is disorganized, such as notes, chat logs or text copied from a web page or PDF, organize it into clear Markdown with headings, lists and tables where they help. Do not add facts that are not in the text or drop ones that are.

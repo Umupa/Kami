@@ -37,6 +37,7 @@ func (p *Panel) view(c *ui.Context) {
 	c.SetTheme(design.UITheme(*c.Theme(), pal, p.sz.Body))
 	if key := (mdKey{pal, p.sz.Body}); p.mdFor != key {
 		p.md.Theme, p.mdFor = design.Markdown(pal, p.sz.Body), key
+		p.md.Block = design.FitTables(p.md.Theme)
 	}
 	c.Root().Background(ui.Transparent)
 	c.OnShortcut(ui.Cmd, ui.KeyEqual, func() { p.stepFontSize(1) })
@@ -748,20 +749,6 @@ func (p *Panel) fadeEdges(list ui.Element) {
 		}
 	}
 	if top == 0 && bottom == 0 {
-		return
-	}
-	if p.sess.Busy() {
-		// A growing reply changes every frame. Shade the two narrow
-		// strips directly without compositing the entire scroll layer.
-		col := p.pal.Background
-		list.DrawOver(func(pt *ui.Painter, r ui.Rect) {
-			if top > 0 {
-				pt.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: r.W, H: top}, ui.LinearGradient{From: col, To: col.Alpha(0), Angle: 180}, 0)
-			}
-			if bottom > 0 {
-				pt.FillGradient(ui.Rect{X: r.X, Y: r.Y + r.H - bottom, W: r.W, H: bottom}, ui.LinearGradient{From: col, To: col.Alpha(0)}, 0)
-			}
-		})
 		return
 	}
 	list.Effect(edgeFade{top, bottom})

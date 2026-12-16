@@ -10,6 +10,7 @@ import (
 
 	"github.com/Umupa/Kami/internal/design"
 	"github.com/Umupa/Kami/internal/llm"
+	"github.com/Umupa/Kami/internal/session"
 )
 
 // A historical turn's actions float over its corner while the pointer is on
@@ -70,4 +71,28 @@ func TestResultFadesWhereCut(t *testing.T) {
 		t.Fatalf("scrolled to %v of %v: want the middle", s.Y, s.MaxY)
 	}
 	h.snapshotNow("result-fade")
+}
+
+// A growing reply keeps the same alpha-only edge fade. Painting the panel
+// color over a translucent result would flash a solid band while it streams.
+func TestStreamingResultFadesThroughTranslucentPanel(t *testing.T) {
+	h := newHarness(t, script{})
+	h.tt.SetVibrancy(true)
+	h.tt.Frame()
+	h.p.sess = &session.Session{Turns: []session.Turn{{
+		Reply:  strings.Repeat("一段正在生成的回复。\n\n", 60),
+		Status: session.Streaming,
+	}}}
+	h.p.list = newList()
+	h.tt.Frame()
+	h.tt.Advance(time.Second)
+	h.tt.Scroll(400, 300, 0, -400)
+	h.tt.Advance(time.Second)
+	if s := h.p.list.scroll; s.Y < 1 || s.Y > s.MaxY-1 {
+		t.Fatalf("scrolled to %v of %v: want the middle", s.Y, s.MaxY)
+	}
+	if !h.p.sess.Busy() {
+		t.Fatal("session is not streaming")
+	}
+	h.snapshotNow("stream-result-fade")
 }

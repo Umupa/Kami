@@ -106,3 +106,16 @@ func TestSystemRunParameters(t *testing.T) {
 		})
 	}
 }
+
+func TestTranslatePromptChoosesOneTargetForMixedText(t *testing.T) {
+	for _, phrase := range []string{
+		"one target language",
+		"Do not choose a direction from the majority language of mixed text",
+		"Translate every prose sentence",
+		"still translate the surrounding explanation",
+	} {
+		if !strings.Contains(translatePrompt, phrase) {
+			t.Errorf("translate prompt does not contain %q", phrase)
+		}
+	}
+}
