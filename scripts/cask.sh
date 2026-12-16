@@ -18,7 +18,7 @@ fi
 
 digest() {
 	gh release view "v$version" --json assets \
-		--jq ".assets[] | select(.name == \"Kami.$version.$1.dmg\") | .digest | ltrimstr(\"sha256:\")"
+		--jq ".assets[] | select(.name == \"kami-$version-$1.dmg\") | .digest | ltrimstr(\"sha256:\")"
 }
 arm=$(digest arm64)
 intel=$(digest amd64)
@@ -35,13 +35,13 @@ if [[ -n "$intel" ]]; then
   sha256 arm:   \"$arm\",
          intel: \"$intel\"
 
-  url \"https://github.com/Umupa/Kami/releases/download/v#{version}/Kami.#{version}.#{arch}.dmg\""
+  url \"https://github.com/Umupa/Kami/releases/download/v#{version}/kami-#{version}-#{arch}.dmg\""
 	needs=""
 else
 	head="  version \"$version\"
   sha256 \"$arm\"
 
-  url \"https://github.com/Umupa/Kami/releases/download/v#{version}/Kami.#{version}.arm64.dmg\""
+  url \"https://github.com/Umupa/Kami/releases/download/v#{version}/kami-#{version}-arm64.dmg\""
 	needs="
   depends_on arch: :arm64"
 fi
