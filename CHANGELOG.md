@@ -2,6 +2,10 @@
 
 每个版本一段，标题是版本号；这一段就是 Kami 更新界面里的「更新内容」，写给用户看，一条一句。
 
+## 0.4.1
+
+- 恢复内置 CaskaydiaCove Nerd Font，界面、正文与代码重新统一使用内置字体。
+
 ## 0.4.0
 
 - 全新首次启动与模型设置：在面板内即可填写 API Key（支持 DeepSeek、OpenAI、Anthropic、OpenRouter 与自定义兼容服务）、自动发现 Ollama / LM Studio 本机模型、查看已有订阅方案或交给 Agent，一键发送 `hello` 试连；没有模型时也能先看示例或直接写笔记，随时按 ⌘, 或输入 /model 更换。
